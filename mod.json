@@ -5,52 +5,56 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v1.0.0",
+	"version": "v2.0.0",
 	"developer": "elproramen-blip",
-	"description": "Clicks for you right before you die to try to save you.",
+	"description": "Path finder that shows where to click and clicks for you before you die.",
 	"settings": {
 		"enabled": {
 			"type": "bool",
 			"name": "Enabled",
-			"description": "Turn the auto-save click on or off.",
+			"description": "Turn the whole mod on or off.",
 			"default": true
 		},
-		"save-window": {
-			"type": "int",
-			"name": "Save Window (frames)",
-			"description": "After an auto-click, how many frames you're allowed to touch a hazard while the jump gets you out. Higher = more forgiving.",
-			"default": 4,
-			"min": 1,
-			"max": 30
+		"show-path": {
+			"type": "bool",
+			"name": "Show Path",
+			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe path, yellow dots = where to click.",
+			"default": true
 		},
-		"hold-frames": {
+		"auto-click": {
+			"type": "bool",
+			"name": "Auto Click",
+			"description": "Take over the button when your current input would kill you and another input would save you. Gives control back once you're safe.",
+			"default": true
+		},
+		"lookahead": {
 			"type": "int",
-			"name": "Click Hold (frames)",
-			"description": "How long the auto-click holds the button down. Longer holds = bigger jumps for ship/UFO/swing.",
+			"name": "Look Ahead (frames)",
+			"description": "How far ahead the path finder checks. Higher sees danger earlier but uses more CPU.",
+			"default": 24,
+			"min": 4,
+			"max": 120
+		},
+		"tap-length": {
+			"type": "int",
+			"name": "Tap Length (frames)",
+			"description": "How long a 'tap' holds the button when the path finder tries tapping.",
 			"default": 3,
 			"min": 1,
 			"max": 30
 		},
-		"cooldown": {
+		"check-every": {
 			"type": "int",
-			"name": "Cooldown (frames)",
-			"description": "Minimum frames between two auto-saves. Stops it from saving you forever.",
-			"default": 30,
-			"min": 0,
-			"max": 600
-		},
-		"max-saves": {
-			"type": "int",
-			"name": "Max Saves Per Attempt",
-			"description": "How many times it can save you in one attempt. 0 = unlimited.",
-			"default": 0,
-			"min": 0,
-			"max": 100
+			"name": "Check Every (frames)",
+			"description": "How often to run the path finder. 1 = every frame (most accurate). Raise it if your game lags.",
+			"default": 1,
+			"min": 1,
+			"max": 10
 		},
 		"safe-mode": {
 			"type": "bool",
 			"name": "Safe Mode",
-			"description": "If the mod saved you during an attempt, don't save that attempt's progress or completion.",
+			"description": "If the path or auto click was used during an attempt, don't save that attempt's progress or completion.",
 			"default": true
 		}
 	}
