@@ -1,0 +1,57 @@
+{
+	"geode": "5.8.2",
+	"gd": {
+		"win": "2.2081"
+	},
+	"id": "elproramen.input-buffer",
+	"name": "Input Buffer",
+	"version": "v1.0.0",
+	"developer": "elproramen-blip",
+	"description": "Clicks for you right before you die to try to save you.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Enabled",
+			"description": "Turn the auto-save click on or off.",
+			"default": true
+		},
+		"save-window": {
+			"type": "int",
+			"name": "Save Window (frames)",
+			"description": "After an auto-click, how many frames you're allowed to touch a hazard while the jump gets you out. Higher = more forgiving.",
+			"default": 4,
+			"min": 1,
+			"max": 30
+		},
+		"hold-frames": {
+			"type": "int",
+			"name": "Click Hold (frames)",
+			"description": "How long the auto-click holds the button down. Longer holds = bigger jumps for ship/UFO/swing.",
+			"default": 3,
+			"min": 1,
+			"max": 30
+		},
+		"cooldown": {
+			"type": "int",
+			"name": "Cooldown (frames)",
+			"description": "Minimum frames between two auto-saves. Stops it from saving you forever.",
+			"default": 30,
+			"min": 0,
+			"max": 600
+		},
+		"max-saves": {
+			"type": "int",
+			"name": "Max Saves Per Attempt",
+			"description": "How many times it can save you in one attempt. 0 = unlimited.",
+			"default": 0,
+			"min": 0,
+			"max": 100
+		},
+		"safe-mode": {
+			"type": "bool",
+			"name": "Safe Mode",
+			"description": "If the mod saved you during an attempt, don't save that attempt's progress or completion.",
+			"default": true
+		}
+	}
+}
