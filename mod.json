@@ -5,7 +5,7 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v2.0.0",
+	"version": "v2.1.0",
 	"developer": "elproramen-blip",
 	"description": "Path finder that shows where to click and clicks for you before you die.",
 	"settings": {
