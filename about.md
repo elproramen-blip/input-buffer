@@ -1,16 +1,25 @@
 # Input Buffer
 
-Clicks for you right before you die, to try to save you.
+A path finder for Geometry Dash. It looks ahead, shows you where you'll go, and clicks for you when you're about to die.
 
-When you touch a hazard, the mod cancels the death and presses jump for you. You get a few frames of grace while the jump carries you out. If you're still in danger after that, you die normally.
+## How it works
+Every frame, the mod saves the game, plays the next moments ahead in a hidden simulation with a few different inputs (your current input, tap, hold, release), and then restores everything.
+
+- **Green line**: your current input is safe
+- **Red line**: your current input dies (red dot = where)
+- **Blue line**: the safe path the path finder found
+- **Yellow dots**: where to click on the safe path
+
+With **Auto Click** on, the mod takes over the button only when your input would kill you and another input would save you, then hands it back.
+
+Deaths are never cancelled, so there's no noclip. If nothing can save you, you die normally.
 
 ## Settings
-- **Enabled**: turn the mod on or off
-- **Save Window**: how many frames of grace you get after an auto-click
-- **Click Hold**: how long the auto-click holds (matters for ship, UFO, swing)
-- **Cooldown**: minimum time between saves
-- **Max Saves Per Attempt**: 0 means unlimited
-- **Safe Mode**: if the mod saved you, that attempt's progress isn't saved (on by default)
+- **Show Path** / **Auto Click**: turn each part on or off
+- **Look Ahead**: how many frames ahead to check
+- **Tap Length**: how long a tap holds
+- **Check Every**: raise this if the game lags
+- **Safe Mode**: assisted attempts don't save progress (on by default)
 
 ## Limits
-Jumping saves you from spikes and from landing on things. It can't save you from hitting a wall head-on, because a jump doesn't move you out of a wall.
+Not supported yet: platformer levels and 2-player levels. Very busy levels may lag with a long look ahead.
