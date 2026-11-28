@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/ui/Notification.hpp>
 
 using namespace geode::prelude;
 
@@ -84,6 +85,8 @@ class $modify(BufferPlayLayer, PlayLayer) {
         int frameCounter = 0;
         bool usedThisAttempt = false;
         bool originalTestMode = false;
+        bool rewindChecked = false; // tested that rewinding works this attempt
+        bool rewindBroken = false;  // rewinding doesn't work: path finder off
     };
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
@@ -121,15 +124,68 @@ class $modify(BufferPlayLayer, PlayLayer) {
         if (auto node = m_fields->pathNode) node->clear();
     }
 
+    // ---- rewind helpers -----------------------------------------------------
+    // GD's checkpoint system is built for practice mode, so we turn the
+    // practice flag on only while saving/loading a checkpoint.
+
+    CheckpointObject* saveState() {
+        bool prev = m_isPracticeMode;
+        m_isPracticeMode = true;
+        auto cp = this->createCheckpoint();
+        m_isPracticeMode = prev;
+        return cp;
+    }
+
+    void loadState(CheckpointObject* cp) {
+        bool prev = m_isPracticeMode;
+        m_isPracticeMode = true;
+        this->loadFromCheckpoint(cp);
+        m_isPracticeMode = prev;
+    }
+
+    // physics timing values that checkpoints don't store
+    struct TimingSnapshot {
+        double extraDelta;
+        int currentStep;
+        int tickIndex;
+    };
+
+    TimingSnapshot saveTiming() {
+        return TimingSnapshot{m_extraDelta, m_currentStep, m_tickIndex};
+    }
+
+    void loadTiming(TimingSnapshot const& t) {
+        m_extraDelta = t.extraDelta;
+        m_currentStep = t.currentStep;
+        m_tickIndex = t.tickIndex;
+    }
+
+    bool sameSpot(CCPoint a, CCPoint b) {
+        return std::abs(a.x - b.x) < 0.01f && std::abs(a.y - b.y) < 0.01f;
+    }
+
+    void disablePathfinder() {
+        auto f = m_fields.self();
+        f->rewindBroken = true;
+        releaseControl();
+        clearPath();
+        Notification::create(
+            "Input Buffer: can't rewind here, path finder turned off",
+            NotificationIcon::Warning
+        )->show();
+    }
+
     // ---- simulation ---------------------------------------------------------
 
     // Returns how many frames the plan survives (plan.size() = survived all).
     // Fills `path` with player 1's positions.
     size_t simulatePlan(
         CheckpointObject* cp, std::vector<bool> const& plan, bool startHeld, float dt,
-        InputSnapshot const& s1, InputSnapshot const& s2, std::vector<CCPoint>& path
+        InputSnapshot const& s1, InputSnapshot const& s2, TimingSnapshot const& timing,
+        std::vector<CCPoint>& path
     ) {
-        this->loadFromCheckpoint(cp);
+        loadState(cp);
+        loadTiming(timing);
         s1.load(m_player1);
         s2.load(m_player2);
         m_queuedButtons.clear();
@@ -201,6 +257,8 @@ class $modify(BufferPlayLayer, PlayLayer) {
             return;
         }
 
+        if (f->rewindBroken) return;
+
         int checkEvery = std::max(1, settingInt("check-every"));
         f->frameCounter++;
 
@@ -236,10 +294,9 @@ class $modify(BufferPlayLayer, PlayLayer) {
         std::vector<bool> release(horizon, false);
 
         // ---- save state ----
-        auto cp = this->createCheckpoint();
+        auto cp = saveState();
         if (!cp) {
-            releaseControl();
-            clearPath();
+            disablePathfinder();
             return;
         }
         cp->retain();
@@ -247,13 +304,38 @@ class $modify(BufferPlayLayer, PlayLayer) {
         InputSnapshot s1, s2;
         s1.save(m_player1);
         s2.save(m_player2);
+        TimingSnapshot timing = saveTiming();
         bool savedEndAnim = m_levelEndAnimationStarted;
         bool startHeld = g_gameHeld;
+        CCPoint startPos = m_player1->getPosition();
+        double startTime = m_gameState.m_levelTime;
 
         g_simulating = true;
 
+        // Safety test (once per attempt): step 1 frame, rewind, and make sure
+        // we really went back. If not, turn the path finder off so the level
+        // can't run ahead.
+        if (!f->rewindChecked) {
+            f->rewindChecked = true;
+            GJBaseGameLayer::update(dt);
+            loadState(cp);
+            loadTiming(timing);
+            s1.load(m_player1);
+            s2.load(m_player2);
+            m_queuedButtons.clear();
+            bool ok = sameSpot(m_player1->getPosition(), startPos) &&
+                      std::abs(m_gameState.m_levelTime - startTime) < 1e-6;
+            if (!ok) {
+                g_simulating = false;
+                m_levelEndAnimationStarted = savedEndAnim;
+                cp->release();
+                disablePathfinder();
+                return;
+            }
+        }
+
         std::vector<CCPoint> yoursPath, bestPath, tmpPath;
-        size_t yoursSurvive = simulatePlan(cp, yours, startHeld, dt, s1, s2, yoursPath);
+        size_t yoursSurvive = simulatePlan(cp, yours, startHeld, dt, s1, s2, timing, yoursPath);
         bool yoursOk = yoursSurvive >= horizon;
 
         std::vector<bool> const* best = nullptr;
@@ -268,7 +350,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
 
             for (auto opt : options) {
                 if (*opt == yours) continue;
-                size_t s = simulatePlan(cp, *opt, startHeld, dt, s1, s2, tmpPath);
+                size_t s = simulatePlan(cp, *opt, startHeld, dt, s1, s2, timing, tmpPath);
                 if (s > bestSurvive || !best) {
                     best = opt;
                     bestSurvive = s;
@@ -279,7 +361,8 @@ class $modify(BufferPlayLayer, PlayLayer) {
         }
 
         // ---- restore real state ----
-        this->loadFromCheckpoint(cp);
+        loadState(cp);
+        loadTiming(timing);
         s1.load(m_player1);
         s2.load(m_player2);
         m_queuedButtons.clear();
@@ -288,6 +371,13 @@ class $modify(BufferPlayLayer, PlayLayer) {
         g_simFinished = false;
         g_simulating = false;
         cp->release();
+
+        // if the rewind ever fails, stop instead of letting the level run ahead
+        if (!sameSpot(m_player1->getPosition(), startPos) ||
+            std::abs(m_gameState.m_levelTime - startTime) > 1e-6) {
+            disablePathfinder();
+            return;
+        }
 
         // ---- draw ----
         clearPath();
@@ -362,6 +452,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         f->commitPos = 0;
         f->frameCounter = 0;
         f->usedThisAttempt = false;
+        f->rewindChecked = false;
         g_botActive = false;
         m_isTestMode = f->originalTestMode;
         clearPath();
