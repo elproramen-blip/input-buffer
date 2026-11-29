@@ -5,9 +5,9 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v4.0.0",
+	"version": "v5.0.0",
 	"developer": "elproramen-blip",
-	"description": "Path finder that shows where to click and clicks for you before you die.",
+	"description": "Path finder that shows where to click and clicks for you before you die. Predicts orbs, pads, portals and moving objects.",
 	"settings": {
 		"title-main": {
 			"type": "title",
@@ -22,7 +22,7 @@
 		"show-path": {
 			"type": "bool",
 			"name": "Show Path",
-			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe path, yellow dots = where to click, grey dot = can't predict past an orb/pad/portal.",
+			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe route, yellow dots = where to click, grey dot = the prediction stops (dual/solo portal or breakable block).",
 			"default": true
 		},
 		"auto-click": {
@@ -64,6 +64,18 @@
 		"title-path-finder": {
 			"type": "title",
 			"name": "Path Finder"
+		},
+		"predict-specials": {
+			"type": "bool",
+			"name": "Predict Orbs, Pads & Portals",
+			"description": "Let the path finder use orbs, jump pads, portals, speed changers and special blocks (D, J, S, H). Turn off if pads or orbs ever act strange.",
+			"default": true
+		},
+		"predict-movers": {
+			"type": "bool",
+			"name": "Predict Moving Objects",
+			"description": "Track moving blocks and spikes near your path and predict where they will be. Turn off if it causes lag.",
+			"default": true
 		},
 		"lookahead": {
 			"type": "int",
@@ -111,31 +123,56 @@
 			"type": "rgba",
 			"name": "Safe Path Color",
 			"description": "Your path when it's safe.",
-			"default": [60, 255, 90, 230]
+			"default": [
+				60,
+				255,
+				90,
+				230
+			]
 		},
 		"color-death": {
 			"type": "rgba",
 			"name": "Death Path Color",
 			"description": "Your path when it would kill you.",
-			"default": [255, 70, 70, 230]
+			"default": [
+				255,
+				70,
+				70,
+				230
+			]
 		},
 		"color-bot": {
 			"type": "rgba",
 			"name": "Safe Route Color",
 			"description": "The safe route the path finder found.",
-			"default": [60, 180, 255, 230]
+			"default": [
+				60,
+				180,
+				255,
+				230
+			]
 		},
 		"color-click": {
 			"type": "rgba",
 			"name": "Click Marker Color",
 			"description": "Dots showing where to click on the safe route.",
-			"default": [255, 230, 30, 255]
+			"default": [
+				255,
+				230,
+				30,
+				255
+			]
 		},
 		"color-unknown": {
 			"type": "rgba",
 			"name": "Unknown Color",
-			"description": "Dot where the prediction stops at an orb, pad or portal.",
-			"default": [180, 180, 180, 220]
+			"description": "Dot where the prediction stops (dual/solo portals and breakable blocks).",
+			"default": [
+				180,
+				180,
+				180,
+				220
+			]
 		}
 	}
 }
