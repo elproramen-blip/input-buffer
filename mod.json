@@ -5,9 +5,9 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v5.0.0",
+	"version": "v5.1.0",
 	"developer": "elproramen-blip",
-	"description": "Path finder that shows where to click and clicks for you before you die. Predicts orbs, pads, portals and moving objects.",
+	"description": "Path finder that shows where to click and clicks for you before you die. Shows where a jump would take you. Predicts orbs, pads, portals and moving objects.",
 	"settings": {
 		"title-main": {
 			"type": "title",
@@ -25,6 +25,12 @@
 			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe route, yellow dots = where to click, grey dot = the prediction stops (dual/solo portal or breakable block).",
 			"default": true
 		},
+		"show-jump": {
+			"type": "bool",
+			"name": "Show Jump Path",
+			"description": "Always show a dashed line of where you'd go if you clicked right now, with a dot and box where you'd land. If you're already holding, it shows what happens if you let go.",
+			"default": true
+		},
 		"auto-click": {
 			"type": "bool",
 			"name": "Auto Click",
@@ -34,7 +40,7 @@
 		"safe-mode": {
 			"type": "bool",
 			"name": "Safe Mode",
-			"description": "If the path or auto click was used during an attempt, don't save that attempt's progress or completion.",
+			"description": "If the path, jump path or auto click was used during an attempt, don't save that attempt's progress or completion.",
 			"default": true
 		},
 		"title-controls": {
@@ -46,6 +52,13 @@
 			"name": "Toggle Path",
 			"description": "Show or hide the path while playing.",
 			"default": "Alt+P",
+			"category": "gameplay"
+		},
+		"key-toggle-jump": {
+			"type": "keybind",
+			"name": "Toggle Jump Path",
+			"description": "Show or hide the jump path while playing.",
+			"default": "Alt+J",
 			"category": "gameplay"
 		},
 		"key-toggle-auto": {
@@ -76,6 +89,17 @@
 			"name": "Predict Moving Objects",
 			"description": "Track moving blocks and spikes near your path and predict where they will be. Turn off if it causes lag.",
 			"default": true
+		},
+		"jump-style": {
+			"type": "string",
+			"name": "Jump Path Style",
+			"description": "Click = one normal quick click. Hold = keep holding the button. Auto = click for cube, ball, UFO, spider and swing; hold for ship, wave and robot.",
+			"default": "Auto",
+			"one-of": [
+				"Auto",
+				"Click",
+				"Hold"
+			]
 		},
 		"lookahead": {
 			"type": "int",
@@ -116,7 +140,7 @@
 		"show-hitbox": {
 			"type": "bool",
 			"name": "Show End Hitbox",
-			"description": "Draw your hitbox at the end of each path (or where you'd die).",
+			"description": "Draw your hitbox at the end of each path, where you'd die, and where a jump would land.",
 			"default": true
 		},
 		"color-safe": {
@@ -150,6 +174,17 @@
 				180,
 				255,
 				230
+			]
+		},
+		"color-jump": {
+			"type": "rgba",
+			"name": "Jump Path Color",
+			"description": "The dashed line showing where a click right now would take you.",
+			"default": [
+				230,
+				120,
+				255,
+				220
 			]
 		},
 		"color-click": {
