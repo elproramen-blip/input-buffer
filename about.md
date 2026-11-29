@@ -20,6 +20,12 @@ Anything the ghost touches is put back exactly as it was after every prediction,
 - **Blue line**: a safe route the path finder found
 - **Yellow dots**: where to click on the safe route
 - **Grey dot**: the prediction stops (dual/solo portals and breakable blocks aren't predicted)
+- **Dashed purple line**: the jump path (see below)
+
+## Jump Path
+A dashed line that always shows where you'd go if you clicked right now, with a dot and box where you'd land. If you're already holding, it shows what happens if you let go. If the jump would kill you, it ends in a red dot.
+
+**Jump Path Style**: *Click* shows one normal quick click, *Hold* shows holding the button, and *Auto* (default) uses a click for cube, ball, UFO, spider and swing, and holding for ship, wave and robot.
 
 ## Auto Click
 When your input would kill you, the mod checks whether a click a little later would still save you. If it would, it waits. When the last good moment gets close, it clicks for you, then gives control back.
@@ -27,13 +33,14 @@ When your input would kill you, the mod checks whether a click a little later wo
 ## In a level
 - **Pause menu**: the Input Buffer button opens the settings
 - **Alt+P**: show/hide the path
+- **Alt+J**: show/hide the jump path
 - **Alt+A**: turn auto click on/off
 - **Status line** (top-left): what's on, and how many times auto click helped
 
 You can change the keys in the settings.
 
 ## Settings
-Orb/pad/portal prediction, moving object prediction, path colors, line thickness, hitbox boxes, look-ahead distance, how early auto click clicks, and how often it checks.
+Jump path on/off and style, orb/pad/portal prediction, moving object prediction, path colors, line thickness, hitbox boxes, look-ahead distance, how early auto click clicks, and how often it checks.
 
 **Safe Mode** (on by default): attempts where the mod helped don't save progress.
 
