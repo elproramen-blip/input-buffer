@@ -4,33 +4,52 @@
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/HardStreak.hpp>
 #include <Geode/modify/GameObject.hpp>
+#include <Geode/modify/EnhancedGameObject.hpp>
+#include <Geode/modify/EffectGameObject.hpp>
+#include <Geode/modify/RingObject.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/ui/GeodeUI.hpp>
 #include <Geode/ui/Notification.hpp>
+#include <cmath>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace geode::prelude;
 
 // =============================================================================
-// Input Buffer v4: path finder + smart auto-click
+// Input Buffer v5: path finder + smart auto-click
 //
-// An invisible "ghost" copy of your icon is simulated ahead every frame (the
-// real level is never touched). The ghost only collides with blocks, spikes
-// and slopes. If it reaches an orb, pad or portal, the prediction stops there
-// and is marked "unknown" instead of guessing.
+// An invisible "ghost" copy of your icon is simulated ahead every frame. The
+// ghost goes through GD's own code for blocks, spikes, slopes, orbs, pads,
+// portals, speed changers and special blocks (D/J/S/H), so its physics match
+// the real game. Anything the ghost touches is put back exactly as it was
+// after every prediction, and visual effects / triggers are blocked while
+// predicting, so the real level is never changed.
 //
-// Auto-click: if your current input dies, it checks whether a click a few
-// frames from now would still save you. If yes, it waits. If not, it clicks
-// now. That makes it click a couple of frames before the last possible moment
-// instead of too early.
+// Moving blocks and spikes near your path are tracked; the ghost sees them
+// where they will be (based on how they are moving right now).
+//
+// Dual/solo portals and breakable blocks are not predicted ("unknown").
+//
+// The isolation approach (which hooks to guard, saving/restoring touched
+// orbs and pads, holding-to-activate orbs) is adapted from EarlyBuffer:
+//   https://github.com/ToldByNun/earlybuffering-gd
+//   Copyright (c) 2026 Audesign, MIT License (see THIRD_PARTY_NOTICES.md)
 // =============================================================================
 
-static bool g_simulating = false;        // ghost simulation running
-static bool g_simDied = false;           // ghost died in the simulation
-static bool g_simTouchedSpecial = false; // ghost reached an orb/pad/portal
-static bool g_autoInput = false;         // bot is sending an input right now
-static bool g_botActive = false;         // bot controls the button
-static bool g_userHolding = false;       // what YOU are physically pressing
-static bool g_gameHeld = false;          // what the game currently thinks is held
+// ---- global state ------------------------------------------------------------
+
+static bool g_simulating = false;    // a ghost prediction is running
+static bool g_simDied = false;       // the ghost died in this prediction
+static bool g_simUnknown = false;    // the ghost hit something we can't predict
+static bool g_applyingRing = false;  // inside our own orb jump
+static bool g_autoInput = false;     // bot is sending an input right now
+static bool g_botActive = false;     // bot controls the button
+static bool g_userHolding = false;   // what YOU are physically pressing
+static bool g_gameHeld = false;      // what the game currently thinks is held
+static bool g_predictSpecials = true; // orbs/pads/portals on
+static bool g_trackMovers = true;     // moving objects on
 
 static PlayerObject* g_ghost1 = nullptr;
 static PlayerObject* g_ghost2 = nullptr;
@@ -38,6 +57,7 @@ static PlayerObject* g_ghost2 = nullptr;
 static float g_stepDt = 0.f;    // physics step size the game is using
 static int g_stepCounter = 0;   // physics steps counted this frame
 static int g_stepsPerFrame = 4; // physics steps per frame (measured)
+static int g_tick = 0;          // real physics steps so far
 
 static constexpr size_t HOLD_REST = 100000; // "keep holding until the end"
 
@@ -45,7 +65,11 @@ static bool isGhost(PlayerObject* p) {
     return p && (p == g_ghost1 || p == g_ghost2);
 }
 
-// ---- settings ---------------------------------------------------------------
+static bool isGhostObject(GameObject* o) {
+    return o && (o == static_cast<GameObject*>(g_ghost1) || o == static_cast<GameObject*>(g_ghost2));
+}
+
+// ---- settings -----------------------------------------------------------------
 
 static bool settingBool(char const* key) {
     return Mod::get()->getSettingValue<bool>(key);
@@ -64,64 +88,440 @@ static ccColor4F settingColor(char const* key) {
     return ccColor4F{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f};
 }
 
-// ---- object types -----------------------------------------------------------
+// ---- objects the ghost touched: saved and put back after every prediction ------
 
-// what the ghost is allowed to collide with
-static bool isCollisionType(GameObjectType t) {
+struct SavedObject {
+    EnhancedGameObject* obj = nullptr;
+    bool activated = false;
+    bool p1 = false;
+    bool p2 = false;
+    bool poweredOn = false;
+    int state = 0;
+    bool isActivated = false;
+    bool egoVisible = false;
+    GLubyte opacity = 255;
+    bool nodeVisible = true;
+    bool isRing = false;
+    bool claimTouch = false;
+};
+
+static std::vector<SavedObject> g_saved;
+static std::map<std::pair<int, int>, int> g_savedActivatedIDs;
+
+static void noteActivated(GameObject* gameObject) {
+    if (!g_simulating || !gameObject) return;
+    auto obj = typeinfo_cast<EnhancedGameObject*>(gameObject);
+    if (!obj) return;
+    for (auto const& s : g_saved) {
+        if (s.obj == obj) return;
+    }
+    SavedObject s;
+    s.obj = obj;
+    s.activated = obj->m_activated;
+    s.p1 = obj->m_activatedByPlayer1;
+    s.p2 = obj->m_activatedByPlayer2;
+    s.poweredOn = obj->m_poweredOn;
+    s.state = obj->m_state;
+    s.isActivated = obj->m_isActivated;
+    s.egoVisible = obj->m_visible;
+    s.opacity = obj->getOpacity();
+    s.nodeVisible = obj->isVisible();
+    if (auto ring = typeinfo_cast<RingObject*>(obj)) {
+        s.isRing = true;
+        s.claimTouch = ring->m_claimTouch;
+    }
+    g_saved.push_back(s);
+}
+
+static void restoreSavedObjects(GJBaseGameLayer* layer) {
+    for (auto const& s : g_saved) {
+        if (!s.obj) continue;
+        s.obj->m_activated = s.activated;
+        s.obj->m_activatedByPlayer1 = s.p1;
+        s.obj->m_activatedByPlayer2 = s.p2;
+        s.obj->m_poweredOn = s.poweredOn;
+        s.obj->m_state = s.state;
+        s.obj->m_isActivated = s.isActivated;
+        s.obj->m_visible = s.egoVisible;
+        s.obj->setOpacity(s.opacity);
+        s.obj->setVisible(s.nodeVisible);
+        if (s.isRing) {
+            if (auto ring = typeinfo_cast<RingObject*>(s.obj)) ring->m_claimTouch = s.claimTouch;
+        }
+    }
+    g_saved.clear();
+    if (layer) layer->m_gameState.m_activatedObjectIDs = g_savedActivatedIDs;
+}
+
+// ---- moving objects -------------------------------------------------------------
+
+struct Mover {
+    float lastX = 0.f;
+    float lastY = 0.f;
+    float lastRot = 0.f;
+    int lastTick = -1;
+    float vx = 0.f;
+    float vy = 0.f;
+    float vr = 0.f;
+    int movedTick = -100000;
+};
+
+struct ActiveMover {
+    GameObject* obj = nullptr;
+    float x = 0.f;
+    float y = 0.f;
+    float rot = 0.f;
+    float vx = 0.f;
+    float vy = 0.f;
+    float vr = 0.f;
+};
+
+static std::unordered_map<GameObject*, Mover> g_movers; // objects near your path
+static std::vector<ActiveMover> g_active;               // the ones moving right now
+static std::unordered_set<GameObject*> g_activeSet;
+static bool g_moversApplied = false;    // movers are at predicted positions
+static bool g_injectedThisCheck = false;
+static std::vector<GameObject*> g_scratch;
+
+static bool isMoverType(GameObjectType t) {
     return t == GameObjectType::Solid || t == GameObjectType::Hazard ||
            t == GameObjectType::AnimatedHazard || t == GameObjectType::Slope;
 }
 
-// things that change your movement that the ghost can't predict
-static bool isSpecialType(GameObjectType t) {
-    switch (t) {
-        case GameObjectType::InverseGravityPortal:
-        case GameObjectType::NormalGravityPortal:
-        case GameObjectType::ShipPortal:
-        case GameObjectType::CubePortal:
-        case GameObjectType::YellowJumpPad:
-        case GameObjectType::PinkJumpPad:
-        case GameObjectType::GravityPad:
-        case GameObjectType::YellowJumpRing:
-        case GameObjectType::PinkJumpRing:
-        case GameObjectType::GravityRing:
-        case GameObjectType::BallPortal:
-        case GameObjectType::RegularSizePortal:
-        case GameObjectType::MiniSizePortal:
-        case GameObjectType::UfoPortal:
-        case GameObjectType::Modifier:
-        case GameObjectType::Breakable:
+static void noteMoverCandidate(GameObject* obj) {
+    if (g_movers.size() >= 6000) return;
+    g_movers.try_emplace(obj);
+}
+
+static void markRectDirty(GameObject* obj) {
+    obj->m_isObjectRectDirty = true;
+    obj->m_isOrientedBoxDirty = true;
+}
+
+static void applyMoverPoses(int ticksAhead) {
+    float k = static_cast<float>(ticksAhead);
+    for (auto const& a : g_active) {
+        a.obj->setPosition({a.x + a.vx * k, a.y + a.vy * k});
+        if (a.vr != 0.f) a.obj->setRotation(a.rot + a.vr * k);
+        markRectDirty(a.obj);
+    }
+    g_moversApplied = true;
+}
+
+static void restoreMoverPoses() {
+    if (!g_moversApplied) return;
+    for (auto const& a : g_active) {
+        a.obj->setPosition({a.x, a.y});
+        a.obj->setRotation(a.rot);
+        markRectDirty(a.obj);
+    }
+    g_moversApplied = false;
+}
+
+// ---- what the ghost is allowed to touch -------------------------------------------
+
+enum class SimAction { Include, Unknown, Skip };
+
+static bool isSpeedPortal(int id) {
+    return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
+}
+
+static SimAction classify(GameObject* obj) {
+    auto type = obj->m_objectType;
+    if (type == GameObjectType::Solid || type == GameObjectType::Hazard ||
+        type == GameObjectType::AnimatedHazard || type == GameObjectType::Slope) {
+        return SimAction::Include;
+    }
+    if (isSpeedPortal(obj->m_objectID)) {
+        return g_predictSpecials ? SimAction::Include : SimAction::Unknown;
+    }
+    switch (type) {
+        // never predicted
         case GameObjectType::DualPortal:
         case GameObjectType::SoloPortal:
+        case GameObjectType::Breakable:
+            return SimAction::Unknown;
+
+        // don't change physics
+        case GameObjectType::InverseMirrorPortal:
+        case GameObjectType::NormalMirrorPortal:
+            return SimAction::Skip;
+
+        // collision blocks / enter effects: let GD handle them (triggers are blocked)
+        case GameObjectType::CollisionObject:
+        case GameObjectType::EnterEffectObject:
+            return g_predictSpecials ? SimAction::Include : SimAction::Skip;
+
+        // orbs, pads, portals, special blocks
+        case GameObjectType::InverseGravityPortal:
+        case GameObjectType::NormalGravityPortal:
+        case GameObjectType::GravityTogglePortal:
+        case GameObjectType::RegularSizePortal:
+        case GameObjectType::MiniSizePortal:
+        case GameObjectType::ShipPortal:
+        case GameObjectType::CubePortal:
+        case GameObjectType::BallPortal:
+        case GameObjectType::UfoPortal:
         case GameObjectType::WavePortal:
         case GameObjectType::RobotPortal:
+        case GameObjectType::SpiderPortal:
+        case GameObjectType::SwingPortal:
         case GameObjectType::TeleportPortal:
+        case GameObjectType::YellowJumpPad:
+        case GameObjectType::PinkJumpPad:
+        case GameObjectType::RedJumpPad:
+        case GameObjectType::GravityPad:
+        case GameObjectType::SpiderPad:
+        case GameObjectType::YellowJumpRing:
+        case GameObjectType::PinkJumpRing:
+        case GameObjectType::RedJumpRing:
+        case GameObjectType::GravityRing:
         case GameObjectType::GreenRing:
         case GameObjectType::DropRing:
-        case GameObjectType::SpiderPortal:
-        case GameObjectType::RedJumpPad:
-        case GameObjectType::RedJumpRing:
-        case GameObjectType::CustomRing:
         case GameObjectType::DashRing:
         case GameObjectType::GravityDashRing:
-        case GameObjectType::Special:
-        case GameObjectType::SwingPortal:
-        case GameObjectType::GravityTogglePortal:
         case GameObjectType::SpiderOrb:
-        case GameObjectType::SpiderPad:
+        case GameObjectType::CustomRing:
         case GameObjectType::TeleportOrb:
-            return true;
+        case GameObjectType::Modifier:
+        case GameObjectType::Special:
+            return g_predictSpecials ? SimAction::Include : SimAction::Unknown;
+
         default:
-            return false;
+            return SimAction::Skip;
     }
 }
 
-// ---- simulation results -----------------------------------------------------
+// ---- orbs: one jump for the ghost, only while jump is held ------------------------
+
+static bool isHoldingJump(PlayerObject* p) {
+    auto it = p->m_holdingButtons.find(static_cast<int>(PlayerButton::Jump));
+    return it != p->m_holdingButtons.end() && it->second;
+}
+
+static void applyRingJump(PlayerObject* ghost, RingObject* ring) {
+    if (!ghost || !ring || !isGhost(ghost)) return;
+    if (!isHoldingJump(ghost)) return; // real GD: orbs only fire while jump is held
+
+    bool multi = ring->m_isMultiActivate || ring->canAllowMultiActivate();
+    if (!multi && (ring->m_claimTouch || ring->m_activated)) return;
+    if (!multi && ghost->m_touchedRings.count(ring->m_uniqueID)) return;
+
+    noteActivated(ring);
+    g_applyingRing = true;
+    ghost->ringJump(ring, false);
+    g_applyingRing = false;
+
+    // claim it for the rest of this prediction (put back afterwards)
+    if (!multi) {
+        ring->m_claimTouch = true;
+        ring->m_activated = true;
+        ring->m_isActivated = true;
+        if (ghost->m_isSecondPlayer) ring->m_activatedByPlayer2 = true;
+        else ring->m_activatedByPlayer1 = true;
+        ghost->m_touchedRings.insert(ring->m_uniqueID);
+    }
+    ghost->m_touchedRing = true;
+    ghost->m_hasEverHitRing = true;
+}
+
+// ---- ghost visuals: never show anything ---------------------------------------------
+
+static void muteParticles(CCParticleSystemQuad* ps, CCParticleSystemQuad* live) {
+    if (!ps || ps == live) return;
+    ps->setVisible(false);
+    ps->stopSystem();
+}
+
+static void muteGhost(PlayerObject* ghost, PlayerObject* live) {
+    if (!ghost) return;
+    ghost->setVisible(false);
+    ghost->m_playEffects = false;
+    if (ghost->m_waveTrail && (!live || ghost->m_waveTrail != live->m_waveTrail)) {
+        ghost->m_waveTrail->m_drawStreak = false;
+        ghost->m_waveTrail->setVisible(false);
+    }
+    if (ghost->m_regularTrail && (!live || ghost->m_regularTrail != live->m_regularTrail)) {
+        ghost->m_regularTrail->setVisible(false);
+    }
+    if (ghost->m_shipStreak && (!live || ghost->m_shipStreak != live->m_shipStreak)) {
+        ghost->m_shipStreak->setVisible(false);
+    }
+    muteParticles(ghost->m_playerGroundParticles, live ? live->m_playerGroundParticles : nullptr);
+    muteParticles(ghost->m_trailingParticles, live ? live->m_trailingParticles : nullptr);
+    muteParticles(ghost->m_shipClickParticles, live ? live->m_shipClickParticles : nullptr);
+    muteParticles(ghost->m_vehicleGroundParticles, live ? live->m_vehicleGroundParticles : nullptr);
+    muteParticles(ghost->m_ufoClickParticles, live ? live->m_ufoClickParticles : nullptr);
+    muteParticles(ghost->m_robotBurstParticles, live ? live->m_robotBurstParticles : nullptr);
+    muteParticles(ghost->m_dashParticles, live ? live->m_dashParticles : nullptr);
+    muteParticles(ghost->m_swingBurstParticles1, live ? live->m_swingBurstParticles1 : nullptr);
+}
+
+static void resetCollisionLog(PlayerObject* p) {
+    if (p->m_collisionLogTop) p->m_collisionLogTop->removeAllObjects();
+    if (p->m_collisionLogBottom) p->m_collisionLogBottom->removeAllObjects();
+    if (p->m_collisionLogLeft) p->m_collisionLogLeft->removeAllObjects();
+    if (p->m_collisionLogRight) p->m_collisionLogRight->removeAllObjects();
+    if (p->m_isDart) return; // wave sliding needs its contact history
+    p->m_lastCollisionTop = -1;
+    p->m_lastCollisionBottom = -1;
+    p->m_lastCollisionLeft = -1;
+    p->m_lastCollisionRight = -1;
+}
+
+static GameObjectType modePortalOf(PlayerObject* p) {
+    if (p->m_isDart) return GameObjectType::WavePortal;
+    if (p->m_isShip) return GameObjectType::ShipPortal;
+    if (p->m_isBall) return GameObjectType::BallPortal;
+    if (p->m_isBird) return GameObjectType::UfoPortal;
+    if (p->m_isRobot) return GameObjectType::RobotPortal;
+    if (p->m_isSpider) return GameObjectType::SpiderPortal;
+    if (p->m_isSwing) return GameObjectType::SwingPortal;
+    return GameObjectType::CubePortal;
+}
+
+// a number describing your size + game mode, to notice changes
+static int formOf(PlayerObject* p) {
+    int form = p->m_vehicleSize < 1.f ? 1 : 0;
+    if (p->m_isShip) form |= 2;
+    if (p->m_isBall) form |= 4;
+    if (p->m_isBird) form |= 8;
+    if (p->m_isDart) form |= 16;
+    if (p->m_isRobot) form |= 32;
+    if (p->m_isSpider) form |= 64;
+    if (p->m_isSwing) form |= 128;
+    return form;
+}
+
+// Copies your icon's full physics state into the ghost.
+static void setupGhost(PlayerObject* ghost, PlayerObject* base) {
+    // copyAttributes can copy trail pointers; keep each icon's own trails
+    auto liveWave = base->m_waveTrail;
+    auto liveRegular = base->m_regularTrail;
+    auto liveShip = base->m_shipStreak;
+    auto ownWave = ghost->m_waveTrail;
+    auto ownRegular = ghost->m_regularTrail;
+    auto ownShip = ghost->m_shipStreak;
+
+    bool baseMini = base->m_vehicleSize < 1.f;
+    if ((ghost->m_vehicleSize < 1.f) != baseMini) ghost->togglePlayerScale(baseMini, true);
+
+    ghost->copyAttributes(base);
+
+    ghost->m_waveTrail = ownWave;
+    ghost->m_regularTrail = ownRegular;
+    ghost->m_shipStreak = ownShip;
+    base->m_waveTrail = liveWave;
+    base->m_regularTrail = liveRegular;
+    base->m_shipStreak = liveShip;
+
+    ghost->setContentSize(base->getContentSize());
+    ghost->setPosition(base->getPosition());
+    ghost->setRotation(base->getRotation());
+    ghost->m_position = base->m_position;
+
+    ghost->m_yVelocity = base->m_yVelocity;
+    ghost->m_fallSpeed = base->m_fallSpeed;
+    ghost->m_gravity = base->m_gravity;
+    ghost->m_gravityMod = base->m_gravityMod;
+    ghost->m_speedMultiplier = base->m_speedMultiplier;
+    ghost->m_yStart = base->m_yStart;
+    ghost->m_playerSpeed = base->m_playerSpeed;
+    ghost->m_vehicleSize = base->m_vehicleSize;
+    ghost->m_isUpsideDown = base->m_isUpsideDown;
+    ghost->m_isSideways = base->m_isSideways;
+    ghost->m_isGoingLeft = base->m_isGoingLeft;
+    ghost->m_isSecondPlayer = base->m_isSecondPlayer;
+    ghost->m_wasTeleported = base->m_wasTeleported;
+    ghost->m_fixGravityBug = base->m_fixGravityBug;
+    ghost->m_reverseSync = base->m_reverseSync;
+    ghost->m_shipRotation = base->m_shipRotation;
+    ghost->m_accelerationOrSpeed = base->m_accelerationOrSpeed;
+    ghost->m_isAccelerating = base->m_isAccelerating;
+    ghost->m_decreaseBoostSlide = base->m_decreaseBoostSlide;
+    ghost->m_totalTime = base->m_totalTime;
+    ghost->m_gameModeChangedTime = base->m_gameModeChangedTime;
+
+    ghost->m_isDashing = base->m_isDashing;
+    ghost->m_dashX = base->m_dashX;
+    ghost->m_dashY = base->m_dashY;
+    ghost->m_dashAngle = base->m_dashAngle;
+    ghost->m_dashStartTime = base->m_dashStartTime;
+    ghost->m_dashRing = base->m_dashRing;
+
+    ghost->m_isOnGround = base->m_isOnGround;
+    ghost->m_lastGroundObject = base->m_lastGroundObject;
+    ghost->m_lastGroundedPos = base->m_lastGroundedPos;
+    ghost->m_lastLandTime = base->m_lastLandTime;
+    ghost->m_lastJumpTime = base->m_lastJumpTime;
+    ghost->m_lastFlipTime = base->m_lastFlipTime;
+    ghost->m_lastSpiderFlipTime = base->m_lastSpiderFlipTime;
+    ghost->m_collidedObject = base->m_collidedObject;
+    ghost->m_lastCollisionTop = base->m_lastCollisionTop;
+    ghost->m_lastCollisionBottom = base->m_lastCollisionBottom;
+    ghost->m_lastCollisionLeft = base->m_lastCollisionLeft;
+    ghost->m_lastCollisionRight = base->m_lastCollisionRight;
+    ghost->m_objectSnappedTo = base->m_objectSnappedTo;
+    ghost->m_snapDistance = base->m_snapDistance;
+    ghost->m_isOnIce = base->m_isOnIce;
+
+    ghost->m_isOnSlope = base->m_isOnSlope;
+    ghost->m_wasOnSlope = base->m_wasOnSlope;
+    ghost->m_slopeVelocity = base->m_slopeVelocity;
+    ghost->m_currentSlope = base->m_currentSlope;
+    ghost->m_currentSlope2 = base->m_currentSlope2;
+    ghost->m_yVelocityBeforeSlope = base->m_yVelocityBeforeSlope;
+    ghost->m_isCollidingWithSlope = base->m_isCollidingWithSlope;
+
+    ghost->m_jumpBuffered = base->m_jumpBuffered;
+    ghost->m_wasJumpBuffered = base->m_wasJumpBuffered;
+    ghost->m_wasRobotJump = base->m_wasRobotJump;
+    ghost->m_fixRobotJump = base->m_fixRobotJump;
+    ghost->m_stateJumpBuffered = base->m_stateJumpBuffered;
+    ghost->m_stateRingJump = base->m_stateRingJump;
+    ghost->m_touchedRing = base->m_touchedRing;
+    ghost->m_touchedCustomRing = base->m_touchedCustomRing;
+    ghost->m_touchedGravityPortal = base->m_touchedGravityPortal;
+    ghost->m_touchedPad = base->m_touchedPad;
+    ghost->m_usedRings = base->m_usedRings;
+    ghost->m_touchedRings = base->m_touchedRings;
+    ghost->m_touchedForceIds = base->m_touchedForceIds;
+    ghost->m_hasEverJumped = base->m_hasEverJumped;
+    ghost->m_hasEverHitRing = base->m_hasEverHitRing;
+    ghost->m_lastPortalPos = base->m_lastPortalPos;
+    ghost->m_lastActivatedPortal = base->m_lastActivatedPortal;
+
+    ghost->m_stateOnGround = base->m_stateOnGround;
+    ghost->m_stateBoostX = base->m_stateBoostX;
+    ghost->m_stateBoostY = base->m_stateBoostY;
+    ghost->m_stateNoAutoJump = base->m_stateNoAutoJump;
+    ghost->m_stateDartSlide = base->m_stateDartSlide;
+    ghost->m_stateHitHead = base->m_stateHitHead;
+    ghost->m_stateFlipGravity = base->m_stateFlipGravity;
+    ghost->m_stateForce = base->m_stateForce;
+    ghost->m_stateForceVector = base->m_stateForceVector;
+    ghost->m_affectedByForces = base->m_affectedByForces;
+
+    ghost->m_isLocked = base->m_isLocked;
+    ghost->m_controlsDisabled = base->m_controlsDisabled;
+    ghost->m_holdingButtons = base->m_holdingButtons;
+    ghost->m_isDead = false;
+
+    if (ghost->m_touchingRings) {
+        ghost->m_touchingRings->removeAllObjects();
+        if (base->m_touchingRings) ghost->m_touchingRings->addObjectsFromArray(base->m_touchingRings);
+    }
+
+    resetCollisionLog(ghost);
+    muteGhost(ghost, base);
+}
+
+// ---- simulation results -----------------------------------------------------------
 
 struct SimResult {
     size_t steps = 0;       // physics steps simulated before stopping
     bool died = false;      // ghost died
-    bool uncertain = false; // stopped at an orb/pad/portal (unknown after that)
+    bool uncertain = false; // stopped at something we can't predict
     CCRect endRect;         // ghost hitbox where it stopped
 };
 
@@ -133,7 +533,7 @@ static std::vector<bool> makePlan(size_t frames, bool base, size_t start, size_t
     return plan;
 }
 
-// ---- PlayLayer --------------------------------------------------------------
+// ---- PlayLayer ------------------------------------------------------------------------
 
 class $modify(BufferPlayLayer, PlayLayer) {
     struct Fields {
@@ -151,44 +551,69 @@ class $modify(BufferPlayLayer, PlayLayer) {
         bool originalTestMode = false;
     };
 
-    // ---- ghosts -------------------------------------------------------------
+    // ---- ghosts -----------------------------------------------------------------------
 
     PlayerObject* makeGhost(CCLayer* layer) {
         auto ghost = PlayerObject::create(1, 1, this, layer, true);
         if (!ghost) return nullptr;
         ghost->setPosition({0.f, 105.f});
-        ghost->setVisible(false);
         layer->addChild(ghost);
+        if (!ghost->m_waveTrail) {
+            if (auto trail = HardStreak::create()) {
+                layer->addChild(trail);
+                ghost->m_waveTrail = trail;
+            }
+        }
+        muteGhost(ghost, nullptr);
         return ghost;
     }
 
+    // Gives a fresh ghost the same game mode body + size as "base".
+    void shapeGhost(PlayerObject* ghost, PlayerObject* base) {
+        if (!ghost || !base) return;
+        auto layer = m_fields->ghostLayer;
+        auto portal = modePortalOf(base);
+        if (portal != GameObjectType::CubePortal) {
+            if (ghost->m_waveTrail && ghost->m_waveTrail->getParent() == layer) {
+                ghost->m_waveTrail->removeFromParentAndCleanup(true);
+            }
+            ghost->m_waveTrail = nullptr;
+            ghost->switchedToMode(portal);
+            if (!ghost->m_waveTrail) {
+                if (auto trail = HardStreak::create()) {
+                    layer->addChild(trail);
+                    ghost->m_waveTrail = trail;
+                }
+            }
+        }
+        bool baseMini = base->m_vehicleSize < 1.f;
+        if ((ghost->m_vehicleSize < 1.f) != baseMini) ghost->togglePlayerScale(baseMini, true);
+        ghost->updatePlayerScale();
+        ghost->updatePlayerArt();
+        muteGhost(ghost, base);
+    }
+
     // Throws away the old ghosts (and every trail/particle they made) and
-    // creates fresh ones on a new hidden layer.
+    // creates fresh ones shaped like your icon right now.
     void rebuildGhosts() {
         auto f = m_fields.self();
+        bool wasSimulating = g_simulating;
+        g_simulating = true; // block effects while building
+
         if (f->ghostLayer) f->ghostLayer->removeFromParentAndCleanup(true);
         g_ghost1 = nullptr;
         g_ghost2 = nullptr;
 
         f->ghostLayer = CCLayer::create();
         f->ghostLayer->setVisible(false);
-        m_objectLayer->addChild(f->ghostLayer, -1);
+        this->addChild(f->ghostLayer, -100);
 
         g_ghost1 = makeGhost(f->ghostLayer);
         g_ghost2 = makeGhost(f->ghostLayer);
-    }
+        if (g_ghost1 && m_player1) shapeGhost(g_ghost1, m_player1);
+        if (g_ghost2 && m_player2) shapeGhost(g_ghost2, m_player2);
 
-    // a number describing your size + game mode, to notice changes
-    static int formOf(PlayerObject* p) {
-        int form = p->m_vehicleSize < 1.f ? 1 : 0;
-        if (p->m_isShip) form |= 2;
-        if (p->m_isBall) form |= 4;
-        if (p->m_isBird) form |= 8;
-        if (p->m_isDart) form |= 16;
-        if (p->m_isRobot) form |= 32;
-        if (p->m_isSpider) form |= 64;
-        if (p->m_isSwing) form |= 128;
-        return form;
+        g_simulating = wasSimulating;
     }
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
@@ -208,8 +633,13 @@ class $modify(BufferPlayLayer, PlayLayer) {
         if (m_uiLayer) m_uiLayer->addChild(f->statusLabel, 100);
         else this->addChild(f->statusLabel, 100);
 
+        g_movers.clear();
+        g_active.clear();
+        g_activeSet.clear();
+        g_saved.clear();
+
         rebuildGhosts();
-        f->lastForm = formOf(m_player1);
+        f->lastForm = m_player1 ? formOf(m_player1) : -1;
 
         g_botActive = false;
         g_gameHeld = false;
@@ -219,7 +649,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         return true;
     }
 
-    // ---- bot control --------------------------------------------------------
+    // ---- bot control --------------------------------------------------------------------
 
     void setGameHeld(bool down) {
         if (down == g_gameHeld) return;
@@ -243,7 +673,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         if (auto node = m_fields->pathNode) node->clear();
     }
 
-    // ---- status line --------------------------------------------------------
+    // ---- status line ----------------------------------------------------------------------
 
     void updateStatus(char const* note) {
         auto f = m_fields.self();
@@ -274,66 +704,89 @@ class $modify(BufferPlayLayer, PlayLayer) {
         f->statusLabel->setColor(g_botActive ? ccColor3B{90, 200, 255} : ccColor3B{255, 255, 255});
     }
 
-    // ---- ghost simulation ---------------------------------------------------
+    // ---- moving objects: measure how the objects near your path move ---------------------
 
-    static void resetCollisionLog(PlayerObject* p) {
-        if (p->m_collisionLogTop) p->m_collisionLogTop->removeAllObjects();
-        if (p->m_collisionLogBottom) p->m_collisionLogBottom->removeAllObjects();
-        if (p->m_collisionLogLeft) p->m_collisionLogLeft->removeAllObjects();
-        if (p->m_collisionLogRight) p->m_collisionLogRight->removeAllObjects();
+    void observeMovers() {
+        if (!m_player1) return;
+        float px = m_player1->getPositionX();
+        for (auto it = g_movers.begin(); it != g_movers.end();) {
+            GameObject* obj = it->first;
+            Mover& m = it->second;
+            float x = obj->getPositionX();
+            if (x < px - 700.f || x > px + 3000.f) {
+                it = g_movers.erase(it);
+                continue;
+            }
+            float y = obj->getPositionY();
+            float rot = obj->getRotation();
+            if (m.lastTick >= 0 && g_tick > m.lastTick) {
+                float dt = static_cast<float>(g_tick - m.lastTick);
+                float dx = x - m.lastX;
+                float dy = y - m.lastY;
+                float dr = rot - m.lastRot;
+                if (dr > 180.f) dr -= 360.f;
+                if (dr < -180.f) dr += 360.f;
+                if (std::fabs(dx) > 0.01f || std::fabs(dy) > 0.01f || std::fabs(dr) > 0.05f) {
+                    m.vx = dx / dt;
+                    m.vy = dy / dt;
+                    m.vr = dr / dt;
+                    m.movedTick = g_tick;
+                } else if (g_tick - m.movedTick > 4) {
+                    m.vx = 0.f;
+                    m.vy = 0.f;
+                    m.vr = 0.f;
+                }
+            }
+            m.lastX = x;
+            m.lastY = y;
+            m.lastRot = rot;
+            m.lastTick = g_tick;
+            ++it;
+        }
+
+        g_active.clear();
+        g_activeSet.clear();
+        for (auto const& entry : g_movers) {
+            auto const& m = entry.second;
+            if (m.vx == 0.f && m.vy == 0.f && m.vr == 0.f) continue;
+            if (std::fabs(m.lastX - px) > 1500.f) continue;
+            ActiveMover a;
+            a.obj = entry.first;
+            a.x = m.lastX;
+            a.y = m.lastY;
+            a.rot = m.lastRot;
+            a.vx = m.vx;
+            a.vy = m.vy;
+            a.vr = m.vr;
+            g_active.push_back(a);
+            g_activeSet.insert(entry.first);
+            if (g_active.size() >= 64) break;
+        }
     }
 
-    static void setupGhost(PlayerObject* ghost, PlayerObject* base, bool startHeld) {
-        // match size first (this is what broke after mini -> big)
-        bool baseMini = base->m_vehicleSize < 1.f;
-        bool ghostMini = ghost->m_vehicleSize < 1.f;
-        if (baseMini != ghostMini) ghost->togglePlayerScale(baseMini, true);
-
-        ghost->copyAttributes(base);
-        ghost->m_gravityMod = base->m_gravityMod;
-        ghost->m_isOnGround = base->m_isOnGround;
-        ghost->m_vehicleSize = base->m_vehicleSize;
-        ghost->setPosition(base->getPosition());
-        ghost->m_yVelocity = base->m_yVelocity;
-        ghost->setVisible(false);
-        if (startHeld) ghost->pushButton(PlayerButton::Jump);
-    }
+    // ---- ghost simulation -------------------------------------------------------------------
 
     SimResult simulatePlan(
-        std::vector<bool> const& plan, int spf, bool startHeld, bool dual,
-        std::vector<CCPoint>& path
+        std::vector<bool> const& plan, int spf, bool dual, std::vector<CCPoint>& path
     ) {
         SimResult r;
-        setupGhost(g_ghost1, m_player1, startHeld);
-        if (dual) setupGhost(g_ghost2, m_player2, startHeld);
+        // start every prediction from the real level
+        restoreMoverPoses();
+        restoreSavedObjects(this);
+
+        setupGhost(g_ghost1, m_player1);
+        if (dual) setupGhost(g_ghost2, m_player2);
 
         path.clear();
         path.push_back(g_ghost1->getPosition());
         g_simDied = false;
-        g_simTouchedSpecial = false;
+        g_simUnknown = false;
 
-        bool held = startHeld;
+        bool held = isHoldingJump(g_ghost1);
         size_t total = plan.size() * static_cast<size_t>(spf);
         r.steps = total;
 
         for (size_t i = 0; i < total; i++) {
-            resetCollisionLog(g_ghost1);
-            this->checkCollisions(g_ghost1, g_stepDt, false);
-            if (dual) {
-                resetCollisionLog(g_ghost2);
-                this->checkCollisions(g_ghost2, g_stepDt, false);
-            }
-            if (g_simDied) {
-                r.steps = i;
-                r.died = true;
-                break;
-            }
-            if (g_simTouchedSpecial) {
-                r.steps = i;
-                r.uncertain = true;
-                break;
-            }
-
             bool want = plan[i / static_cast<size_t>(spf)];
             if (want != held) {
                 if (want) {
@@ -346,16 +799,41 @@ class $modify(BufferPlayLayer, PlayLayer) {
                 held = want;
             }
 
+            if (g_trackMovers && !g_active.empty()) applyMoverPoses(static_cast<int>(i) + 1);
+
             g_ghost1->update(g_stepDt);
-            if (dual) g_ghost2->update(g_stepDt);
+            resetCollisionLog(g_ghost1);
+            g_injectedThisCheck = false;
+            this->checkCollisions(g_ghost1, g_stepDt, false);
+            g_ghost1->m_isDead = false;
+
+            if (dual) {
+                g_ghost2->update(g_stepDt);
+                resetCollisionLog(g_ghost2);
+                g_injectedThisCheck = false;
+                this->checkCollisions(g_ghost2, g_stepDt, false);
+                g_ghost2->m_isDead = false;
+            }
+
             path.push_back(g_ghost1->getPosition());
+
+            if (g_simDied) {
+                r.steps = i;
+                r.died = true;
+                break;
+            }
+            if (g_simUnknown) {
+                r.steps = i;
+                r.uncertain = true;
+                break;
+            }
         }
 
         r.endRect = g_ghost1->getObjectRect();
         return r;
     }
 
-    // ---- drawing ------------------------------------------------------------
+    // ---- drawing ------------------------------------------------------------------------------
 
     void drawLine(std::vector<CCPoint> const& path, ccColor4F color, float width) {
         auto node = m_fields->pathNode;
@@ -407,7 +885,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         }
     }
 
-    // ---- main path finder (runs once per frame, after physics) ---------------
+    // ---- main path finder (runs once per frame, after physics) ---------------------------------
 
     void runPathfinder() {
         auto f = m_fields.self();
@@ -464,6 +942,9 @@ class $modify(BufferPlayLayer, PlayLayer) {
             return;
         }
 
+        g_predictSpecials = settingBool("predict-specials");
+        g_trackMovers = settingBool("predict-movers");
+
         int spf = std::clamp(g_stepsPerFrame, 1, 16);
         size_t horizon = static_cast<size_t>(std::max(4, settingInt("lookahead")));
         size_t margin = static_cast<size_t>(std::clamp(settingInt("click-margin"), 0, 10));
@@ -473,21 +954,32 @@ class $modify(BufferPlayLayer, PlayLayer) {
 
         static size_t const lengths[] = {1, 2, 3, 5, 8, 13, HOLD_REST};
 
+        // ---- start a prediction session ----
+        if (g_trackMovers) {
+            observeMovers();
+        } else {
+            g_movers.clear();
+            g_active.clear();
+            g_activeSet.clear();
+        }
+        g_saved.clear();
+        g_savedActivatedIDs = m_gameState.m_activatedObjectIDs;
+        g_moversApplied = false;
         g_simulating = true;
 
         // 1) your path: keep doing what you're doing
         std::vector<bool> yours(horizon, base);
         std::vector<CCPoint> yoursPath, planPath, tmpPath;
-        SimResult yr = simulatePlan(yours, spf, startHeld, dual, yoursPath);
+        SimResult yr = simulatePlan(yours, spf, dual, yoursPath);
         bool yoursSafe = !yr.died;
 
         if (yr.died && yr.steps == 0) f->instantDeaths++;
         else f->instantDeaths = 0;
 
-        std::vector<bool> plan;   // plan to draw in blue
+        std::vector<bool> plan; // plan to draw in blue
         SimResult planResult;
         bool havePlan = false;
-        bool actNow = false;      // start a new bot plan this frame
+        bool actNow = false;    // start a new bot plan this frame
         bool keepCommitted = false;
 
         if (!yoursSafe) {
@@ -497,7 +989,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
             if (g_botActive && f->commitPos < f->committed.size()) {
                 std::vector<bool> rest(f->committed.begin() + f->commitPos, f->committed.end());
                 rest.resize(horizon, base);
-                SimResult cr = simulatePlan(rest, spf, startHeld, dual, tmpPath);
+                SimResult cr = simulatePlan(rest, spf, dual, tmpPath);
                 if (!cr.died) {
                     keepCommitted = true;
                     plan = rest;
@@ -512,7 +1004,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
             if (!keepCommitted && margin + 1 < deathFrame) {
                 for (size_t len : lengths) {
                     auto p = makePlan(horizon, base, margin + 1, len);
-                    SimResult pr = simulatePlan(p, spf, startHeld, dual, tmpPath);
+                    SimResult pr = simulatePlan(p, spf, dual, tmpPath);
                     if (!pr.died) {
                         canWait = true;
                         plan = p;
@@ -532,7 +1024,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
                 bool haveBest = false;
                 for (size_t len : lengths) {
                     auto p = makePlan(horizon, base, 0, len);
-                    SimResult pr = simulatePlan(p, spf, startHeld, dual, tmpPath);
+                    SimResult pr = simulatePlan(p, spf, dual, tmpPath);
                     if (!haveBest || (!pr.died && bestResult.died) ||
                         (pr.died && bestResult.died && pr.steps > bestResult.steps)) {
                         best = p;
@@ -554,11 +1046,14 @@ class $modify(BufferPlayLayer, PlayLayer) {
             }
         }
 
+        // ---- end the session: put the real level back exactly ----
+        restoreMoverPoses();
+        restoreSavedObjects(this);
         g_simulating = false;
         g_simDied = false;
-        g_simTouchedSpecial = false;
-        g_ghost1->setVisible(false);
-        if (g_ghost2) g_ghost2->setVisible(false);
+        g_simUnknown = false;
+        muteGhost(g_ghost1, m_player1);
+        if (g_ghost2) muteGhost(g_ghost2, m_player2);
 
         // ---- draw ----
         clearPath();
@@ -595,7 +1090,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         updateStatus(g_botActive ? "clicking" : nullptr);
     }
 
-    // ---- PlayLayer hooks ----------------------------------------------------
+    // ---- PlayLayer hooks ------------------------------------------------------------------------
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (g_simulating) {
@@ -635,6 +1130,14 @@ class $modify(BufferPlayLayer, PlayLayer) {
         g_botActive = false;
         m_isTestMode = f->originalTestMode;
         clearPath();
+        for (auto& entry : g_movers) {
+            entry.second.lastTick = -1; // objects jump back at a reset
+            entry.second.vx = 0.f;
+            entry.second.vy = 0.f;
+            entry.second.vr = 0.f;
+        }
+        g_active.clear();
+        g_activeSet.clear();
         PlayLayer::resetLevel();
         g_gameHeld = g_userHolding;
     }
@@ -644,11 +1147,15 @@ class $modify(BufferPlayLayer, PlayLayer) {
         g_ghost2 = nullptr;
         g_botActive = false;
         g_simulating = false;
+        g_movers.clear();
+        g_active.clear();
+        g_activeSet.clear();
+        g_saved.clear();
         PlayLayer::onQuit();
     }
 };
 
-// ---- GJBaseGameLayer --------------------------------------------------------
+// ---- GJBaseGameLayer ---------------------------------------------------------------------------
 
 class $modify(BufferBaseLayer, GJBaseGameLayer) {
     // runs once per frame, after physics: plan the next frame's input
@@ -676,86 +1183,262 @@ class $modify(BufferBaseLayer, GJBaseGameLayer) {
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
     }
 
-    // During a simulation the ghost only collides with blocks, spikes and
-    // slopes. Touching an orb/pad/portal ends the prediction ("unknown").
+    // What the ghost collides with during a prediction.
     void collisionCheckObjects(
         PlayerObject* player, std::vector<GameObject*>* objects, int objectCount, float dt
     ) {
-        if (g_simulating && objects) {
-            std::vector<GameObject*> filtered;
-            filtered.reserve(static_cast<size_t>(std::max(0, objectCount)));
-            CCRect playerRect = player->getObjectRect();
-            int count = std::min(objectCount, static_cast<int>(objects->size()));
-            for (int i = 0; i < count; i++) {
-                auto obj = objects->at(static_cast<size_t>(i));
-                if (!obj) continue;
-                auto type = obj->m_objectType;
-                if (isCollisionType(type)) {
-                    filtered.push_back(obj);
-                } else if (!g_simTouchedSpecial && isSpecialType(type) &&
-                           obj->getObjectRect().intersectsRect(playerRect)) {
-                    g_simTouchedSpecial = true;
-                }
-            }
-            GJBaseGameLayer::collisionCheckObjects(
-                player, &filtered, static_cast<int>(filtered.size()), dt
-            );
+        if (!g_simulating) {
+            GJBaseGameLayer::collisionCheckObjects(player, objects, objectCount, dt);
             return;
         }
-        GJBaseGameLayer::collisionCheckObjects(player, objects, objectCount, dt);
+        if (!isGhost(player) || !objects) return; // only the ghost collides while predicting
+
+        auto& filtered = g_scratch;
+        filtered.clear();
+        if (filtered.capacity() < static_cast<size_t>(std::max(0, objectCount))) {
+            filtered.reserve(static_cast<size_t>(std::max(0, objectCount)));
+        }
+        CCRect playerRect = player->getObjectRect();
+        GameObject* real1 = m_player1;
+        GameObject* real2 = m_player2;
+        int count = std::min(objectCount, static_cast<int>(objects->size()));
+
+        for (int i = 0; i < count; i++) {
+            auto obj = objects->at(static_cast<size_t>(i));
+            if (!obj || obj == real1 || obj == real2 || isGhostObject(obj)) continue;
+            if (g_moversApplied && g_activeSet.count(obj)) continue; // added below
+
+            switch (classify(obj)) {
+                case SimAction::Include: {
+                    auto type = obj->m_objectType;
+                    if (isMoverType(type)) {
+                        if (g_trackMovers) noteMoverCandidate(obj);
+                    } else if (obj->getObjectRect().intersectsRect(playerRect)) {
+                        noteActivated(obj); // save before GD changes it
+                    }
+                    filtered.push_back(obj);
+                    break;
+                }
+                case SimAction::Unknown:
+                    if (obj->getObjectRect().intersectsRect(playerRect)) g_simUnknown = true;
+                    break;
+                case SimAction::Skip:
+                default:
+                    break;
+            }
+        }
+
+        // moving objects at their predicted positions
+        if (g_moversApplied && !g_injectedThisCheck) {
+            g_injectedThisCheck = true;
+            CCRect area = playerRect;
+            area.origin.x -= 60.f;
+            area.origin.y -= 60.f;
+            area.size.width += 120.f;
+            area.size.height += 120.f;
+            for (auto const& a : g_active) {
+                if (a.obj->getObjectRect().intersectsRect(area)) filtered.push_back(a.obj);
+            }
+        }
+
+        GJBaseGameLayer::collisionCheckObjects(
+            player, &filtered, static_cast<int>(filtered.size()), dt
+        );
     }
 
     bool canBeActivatedByPlayer(PlayerObject* player, EffectGameObject* object) {
-        if (g_simulating) return false;
+        if (g_simulating && !isGhost(player)) return false;
         return GJBaseGameLayer::canBeActivatedByPlayer(player, object);
     }
 
     void playerTouchedRing(PlayerObject* player, RingObject* ring) {
-        if (g_simulating) return;
+        if (g_simulating) {
+            if (isGhost(player) && ring) applyRingJump(player, ring);
+            return;
+        }
+        if (!player || !ring) return;
         GJBaseGameLayer::playerTouchedRing(player, ring);
     }
 
-    void flipGravity(PlayerObject* player, bool flip, bool noEffects) {
+    void playerTouchedTrigger(PlayerObject* player, EffectGameObject* object) {
         if (g_simulating) return;
+        GJBaseGameLayer::playerTouchedTrigger(player, object);
+    }
+
+    void bumpPlayer(PlayerObject* player, EffectGameObject* object) {
+        if (g_simulating) {
+            if (!isGhost(player) || !object) return;
+            noteActivated(object);
+            GJBaseGameLayer::bumpPlayer(player, object);
+            return;
+        }
+        GJBaseGameLayer::bumpPlayer(player, object);
+    }
+
+    void flipGravity(PlayerObject* player, bool flip, bool noEffects) {
+        if (g_simulating) {
+            if (player) player->flipGravity(flip, true); // only the ghost, no effects
+            return;
+        }
         GJBaseGameLayer::flipGravity(player, flip, noEffects);
+    }
+
+    void gameEventTriggered(GJGameEvent event, int material, int playerID) {
+        if (g_simulating) return;
+        GJBaseGameLayer::gameEventTriggered(event, material, playerID);
+    }
+
+    CCParticleSystemQuad* spawnParticle(
+        char const* plist, int zOrder, tCCPositionType positionType, CCPoint position
+    ) {
+        if (g_simulating) return nullptr;
+        return GJBaseGameLayer::spawnParticle(plist, zOrder, positionType, position);
+    }
+
+    CCParticleSystemQuad* createParticle(
+        int objectType, char const* plistName, int tag, tCCPositionType positionType
+    ) {
+        if (g_simulating) return nullptr;
+        return GJBaseGameLayer::createParticle(objectType, plistName, tag, positionType);
+    }
+
+    CCParticleSystemQuad* claimParticle(std::string key, int zLayer) {
+        if (g_simulating) return nullptr;
+        return GJBaseGameLayer::claimParticle(key, zLayer);
+    }
+
+    CCParticleSystemQuad* createCustomParticle(
+        std::string const& key, ParticleStruct const& particleStruct, int minimum, bool dontAdd
+    ) {
+        if (g_simulating) return nullptr;
+        return GJBaseGameLayer::createCustomParticle(key, particleStruct, minimum, dontAdd);
+    }
+
+    CCParticleSystemQuad* claimCustomParticle(
+        std::string const& key, ParticleStruct const& particleStruct, int zLayer, int zOrder,
+        int uiObject, bool dontAdd
+    ) {
+        if (g_simulating) return nullptr;
+        return GJBaseGameLayer::claimCustomParticle(key, particleStruct, zLayer, zOrder, uiObject, dontAdd);
     }
 };
 
-// ---- PlayerObject -----------------------------------------------------------
+// ---- PlayerObject ------------------------------------------------------------------------------
 
 class $modify(BufferPlayerObject, PlayerObject) {
     void update(float dt) {
+        if (isGhost(this) && !g_simulating) return; // ghosts only move in predictions
         PlayerObject::update(dt);
         if (g_simulating) return;
         auto pl = PlayLayer::get();
         if (pl && this == pl->m_player1) {
             g_stepDt = dt;   // copy the real physics step size
             g_stepCounter++; // count steps per frame
+            g_tick++;
         }
     }
 
     void ringJump(RingObject* ring, bool skipCheck) {
-        if (g_simulating) return;
+        if (g_simulating) {
+            if (g_applyingRing) {
+                PlayerObject::ringJump(ring, skipCheck);
+                return;
+            }
+            if (isGhost(this)) applyRingJump(this, ring);
+            return;
+        }
+        if (isGhost(this)) return;
         PlayerObject::ringJump(ring, skipCheck);
     }
 
     void incrementJumps() {
-        if (g_simulating) return;
+        if (g_simulating || isGhost(this)) return; // don't count ghost jumps in your stats
         PlayerObject::incrementJumps();
+    }
+
+    void playerDestroyed(bool noEffects) {
+        if (isGhost(this)) {
+            m_isDead = false;
+            return;
+        }
+        if (g_simulating) return;
+        PlayerObject::playerDestroyed(noEffects);
     }
 
     void playSpiderDashEffect(CCPoint from, CCPoint to) {
         if (g_simulating) return;
         PlayerObject::playSpiderDashEffect(from, to);
     }
+
+    void playBumpEffect(int objectType, GameObject* object) {
+        if (g_simulating) return;
+        PlayerObject::playBumpEffect(objectType, object);
+    }
+
+    void spawnCircle() {
+        if (g_simulating) return;
+        PlayerObject::spawnCircle();
+    }
+
+    void spawnDualCircle() {
+        if (g_simulating) return;
+        PlayerObject::spawnDualCircle();
+    }
+
+    void spawnPortalCircle(ccColor3B color, float startRadius) {
+        if (g_simulating) return;
+        PlayerObject::spawnPortalCircle(color, startRadius);
+    }
+
+    void spawnScaleCircle() {
+        if (g_simulating) return;
+        PlayerObject::spawnScaleCircle();
+    }
+
+    void createFadeOutDartStreak() {
+        if (isGhost(this)) return;
+        PlayerObject::createFadeOutDartStreak();
+    }
+
+    void fadeOutStreak2(float duration) {
+        if (isGhost(this)) return;
+        PlayerObject::fadeOutStreak2(duration);
+    }
+
+    void activateStreak() {
+        if (isGhost(this)) return;
+        PlayerObject::activateStreak();
+    }
 };
 
-// ---- no visual effects from the ghost ---------------------------------------
+// ---- level objects: no effects, triggers or "used" state from the ghost -----------------------
 
-class $modify(BufferHardStreak, HardStreak) {
-    void addPoint(CCPoint point) {
+class $modify(BufferEnhancedObject, EnhancedGameObject) {
+    void activatedByPlayer(PlayerObject* player) {
+        if (g_simulating) {
+            noteActivated(this);
+            if (typeinfo_cast<RingObject*>(this)) return; // orbs: handled by applyRingJump
+            EnhancedGameObject::activatedByPlayer(player);
+            return;
+        }
+        EnhancedGameObject::activatedByPlayer(player);
+    }
+
+    void powerOnObject(int state) {
+        if (g_simulating) {
+            noteActivated(this);
+            if (typeinfo_cast<RingObject*>(this)) return;
+            EnhancedGameObject::powerOnObject(state);
+            return;
+        }
+        EnhancedGameObject::powerOnObject(state);
+    }
+};
+
+class $modify(BufferEffectObject, EffectGameObject) {
+    void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
         if (g_simulating) return;
-        HardStreak::addPoint(point);
+        EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
     }
 };
 
@@ -764,9 +1447,52 @@ class $modify(BufferGameObject, GameObject) {
         if (g_simulating) return;
         GameObject::playShineEffect();
     }
+
+    void activateObject() {
+        if (g_simulating) {
+            noteActivated(this);
+            return;
+        }
+        GameObject::activateObject();
+    }
+
+    void deactivateObject(bool deactivate) {
+        if (g_simulating) return;
+        GameObject::deactivateObject(deactivate);
+    }
 };
 
-// ---- pause menu: settings button --------------------------------------------
+class $modify(BufferRingObject, RingObject) {
+    void spawnCircle() {
+        if (g_simulating) return;
+        RingObject::spawnCircle();
+    }
+
+    void powerOnObject(int state) {
+        if (g_simulating) {
+            noteActivated(this);
+            return;
+        }
+        RingObject::powerOnObject(state);
+    }
+
+    void triggerActivated(float xPosition) {
+        if (g_simulating) {
+            noteActivated(this);
+            return;
+        }
+        RingObject::triggerActivated(xPosition);
+    }
+};
+
+class $modify(BufferHardStreak, HardStreak) {
+    void addPoint(CCPoint point) {
+        if (g_simulating) return;
+        HardStreak::addPoint(point);
+    }
+};
+
+// ---- pause menu: settings button -----------------------------------------------------------------
 
 class $modify(BufferPauseLayer, PauseLayer) {
     void customSetup() {
@@ -799,7 +1525,7 @@ class $modify(BufferPauseLayer, PauseLayer) {
     }
 };
 
-// ---- keybinds: toggle while playing -----------------------------------------
+// ---- keybinds: toggle while playing ----------------------------------------------------------------
 
 static void toggleSetting(char const* key, char const* name) {
     bool value = !Mod::get()->getSettingValue<bool>(key);
