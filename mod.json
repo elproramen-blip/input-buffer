@@ -1,213 +1,166 @@
 {
-	"geode": "6.0.0",
+	"geode": "6.1.0",
 	"gd": {
-		"win": "2.2091"
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
 	},
-	"id": "elproramen.input-buffer",
-	"name": "Input Buffer",
-	"version": "v5.1.0",
-	"developer": "elproramen-blip",
-	"description": "Path finder that shows where to click and clicks for you before you die. Shows where a jump would take you. Predicts orbs, pads, portals and moving objects.",
+	"id": "local.buffer-input",
+	"name": "Buffer Input",
+	"version": "v1.0.0",
+	"developer": "local",
+	"description": "Input buffer for orbs, dash orbs and landings, plus jump and fall prediction lines.",
 	"settings": {
-		"title-main": {
+		"buffer-title": {
 			"type": "title",
-			"name": "Main"
+			"name": "Input Buffer"
 		},
-		"enabled": {
+		"buffer-enabled": {
 			"type": "bool",
-			"name": "Enabled",
-			"description": "Turn the whole mod on or off.",
+			"name": "Enable buffer",
+			"description": "If you tap a little <cy>too early</c>, the tap is saved and replayed the moment it would have worked.",
 			"default": true
 		},
-		"show-path": {
-			"type": "bool",
-			"name": "Show Path",
-			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe route, yellow dots = where to click, grey dot = the prediction stops (dual/solo portal or breakable block).",
-			"default": true
+		"buffer-window": {
+			"type": "int",
+			"name": "Buffer window (ms)",
+			"description": "How long after you let go a missed tap stays saved. Around <cg>60-120 ms</c> feels natural; higher is more forgiving.",
+			"default": 90,
+			"min": 10,
+			"max": 300,
+			"control": {
+				"slider": true,
+				"slider-step": 5,
+				"input": true,
+				"arrows": true,
+				"arrow-step": 5
+			},
+			"enable-if": "buffer-enabled"
 		},
-		"show-jump": {
+		"buffer-orbs": {
 			"type": "bool",
-			"name": "Show Jump Path",
-			"description": "Always show a dashed line of where you'd go if you clicked right now, with a dot and box where you'd land. If you're already holding, it shows what happens if you let go.",
-			"default": true
+			"name": "Buffer orbs",
+			"description": "Yellow, pink, red, blue, green, black and spider orbs.",
+			"default": true,
+			"enable-if": "buffer-enabled"
 		},
-		"auto-click": {
+		"buffer-dash-orbs": {
 			"type": "bool",
-			"name": "Auto Click",
-			"description": "Take over the button when your current input would kill you and a click would save you. Gives control back once you're safe.",
-			"default": true
+			"name": "Buffer dash orbs",
+			"description": "Green and pink dash orbs. The replayed tap is held for as long as your real tap was.",
+			"default": true,
+			"enable-if": "buffer-enabled"
 		},
-		"safe-mode": {
+		"buffer-landing": {
 			"type": "bool",
-			"name": "Safe Mode",
-			"description": "If the path, jump path or auto click was used during an attempt, don't save that attempt's progress or completion.",
-			"default": true
+			"name": "Buffer landings",
+			"description": "Tap just before you land (cube, robot, ball, spider) and you jump as soon as you touch the ground.",
+			"default": true,
+			"enable-if": "buffer-enabled"
 		},
-		"title-controls": {
+		"buffer-flying": {
+			"type": "bool",
+			"name": "Orb buffer in flying modes",
+			"description": "Also buffer orbs in ship, UFO, wave and swing. Off by default because taps in these modes already do something.",
+			"default": false,
+			"enable-if": "buffer-enabled"
+		},
+		"respect-j-blocks": {
+			"type": "bool",
+			"name": "Respect J blocks",
+			"description": "Inside a <cy>J block</c> (stop jump buffer), the game turns buffering off. Keep this on to obey the level creator.",
+			"default": true,
+			"enable-if": "buffer-enabled"
+		},
+		"buffer-indicator": {
+			"type": "bool",
+			"name": "Show saved tap",
+			"description": "Draws a ring around your icon while a tap is saved in the buffer.",
+			"default": true,
+			"enable-if": "buffer-enabled"
+		},
+		"prediction-title": {
 			"type": "title",
-			"name": "Controls (while playing)"
+			"name": "Prediction"
 		},
-		"key-toggle-path": {
-			"type": "keybind",
-			"name": "Toggle Path",
-			"description": "Show or hide the path while playing.",
-			"default": "Alt+P",
-			"category": "gameplay"
-		},
-		"key-toggle-jump": {
-			"type": "keybind",
-			"name": "Toggle Jump Path",
-			"description": "Show or hide the jump path while playing.",
-			"default": "Alt+J",
-			"category": "gameplay"
-		},
-		"key-toggle-auto": {
-			"type": "keybind",
-			"name": "Toggle Auto Click",
-			"description": "Turn auto click on or off while playing.",
-			"default": "Alt+A",
-			"category": "gameplay"
-		},
-		"show-status": {
+		"jump-prediction": {
 			"type": "bool",
-			"name": "Show Status Line",
-			"description": "Show a small line in the top-left corner with what's on and how many times auto click helped this attempt.",
+			"name": "Jump prediction",
+			"description": "Draws where you go if you <cg>press</c> now (or keep holding).",
 			"default": true
 		},
-		"title-path-finder": {
-			"type": "title",
-			"name": "Path Finder"
-		},
-		"predict-specials": {
+		"fall-prediction": {
 			"type": "bool",
-			"name": "Predict Orbs, Pads & Portals",
-			"description": "Let the path finder use orbs, jump pads, portals, speed changers and special blocks (D, J, S, H). Turn off if pads or orbs ever act strange.",
+			"name": "Fall prediction",
+			"description": "Draws where you go if you <cr>don't press</c> (or let go now).",
 			"default": true
 		},
-		"predict-movers": {
-			"type": "bool",
-			"name": "Predict Moving Objects",
-			"description": "Track moving blocks and spikes near your path and predict where they will be. Turn off if it causes lag.",
-			"default": true
-		},
-		"jump-style": {
+		"jump-input": {
 			"type": "string",
-			"name": "Jump Path Style",
-			"description": "Click = one normal quick click. Hold = keep holding the button. Auto = click for cube, ball, UFO, spider and swing; hold for ship, wave and robot.",
-			"default": "Auto",
-			"one-of": [
-				"Auto",
-				"Click",
-				"Hold"
-			]
+			"name": "Jump prediction input",
+			"description": "<cy>Tap</c>: a short click. <cy>Hold</c>: keep holding for the whole line.",
+			"default": "Tap",
+			"one-of": ["Tap", "Hold"]
 		},
-		"lookahead": {
+		"tap-length": {
 			"type": "int",
-			"name": "Look Ahead (frames)",
-			"description": "How far ahead to predict. Higher sees danger earlier but uses more CPU.",
-			"default": 30,
-			"min": 4,
-			"max": 120
+			"name": "Tap length (ms)",
+			"description": "How long a predicted tap is held.",
+			"default": 60,
+			"min": 5,
+			"max": 400,
+			"control": {
+				"slider": true,
+				"slider-step": 5,
+				"input": true
+			}
 		},
-		"click-margin": {
+		"prediction-length": {
 			"type": "int",
-			"name": "Click Early (frames)",
-			"description": "Auto click waits until this many frames before the last moment that still saves you. Higher = clicks earlier (safer if the game stutters).",
-			"default": 2,
-			"min": 0,
-			"max": 10
+			"name": "Prediction length (steps)",
+			"description": "How far ahead to predict. The game runs 240 steps per second, so 240 is about one second.",
+			"default": 240,
+			"min": 30,
+			"max": 720,
+			"control": {
+				"slider": true,
+				"slider-step": 10,
+				"input": true
+			}
 		},
-		"check-every": {
-			"type": "int",
-			"name": "Check Every (frames)",
-			"description": "How often to run the path finder. 1 = every frame (most accurate). Raise it if your game lags.",
-			"default": 1,
-			"min": 1,
-			"max": 10
+		"prediction-markers": {
+			"type": "bool",
+			"name": "Show markers",
+			"description": "Marks orbs, dash orbs, pads, portals, D/J/S/H blocks, landings and deaths along the lines.",
+			"default": true
 		},
-		"title-look": {
-			"type": "title",
-			"name": "Look"
+		"practice-only": {
+			"type": "bool",
+			"name": "Predict in practice only",
+			"default": false
 		},
 		"line-width": {
 			"type": "float",
-			"name": "Line Thickness",
-			"description": "How thick the path lines are.",
-			"default": 1.0,
-			"min": 0.2,
-			"max": 5.0
+			"name": "Line width",
+			"default": 1.5,
+			"min": 0.5,
+			"max": 5.0,
+			"control": {
+				"slider": true,
+				"slider-step": 0.5,
+				"input": true
+			}
 		},
-		"show-hitbox": {
-			"type": "bool",
-			"name": "Show End Hitbox",
-			"description": "Draw your hitbox at the end of each path, where you'd die, and where a jump would land.",
-			"default": true
-		},
-		"color-safe": {
+		"jump-color": {
 			"type": "rgba",
-			"name": "Safe Path Color",
-			"description": "Your path when it's safe.",
-			"default": [
-				60,
-				255,
-				90,
-				230
-			]
+			"name": "Jump line color",
+			"default": [80, 255, 120, 230]
 		},
-		"color-death": {
+		"fall-color": {
 			"type": "rgba",
-			"name": "Death Path Color",
-			"description": "Your path when it would kill you.",
-			"default": [
-				255,
-				70,
-				70,
-				230
-			]
-		},
-		"color-bot": {
-			"type": "rgba",
-			"name": "Safe Route Color",
-			"description": "The safe route the path finder found.",
-			"default": [
-				60,
-				180,
-				255,
-				230
-			]
-		},
-		"color-jump": {
-			"type": "rgba",
-			"name": "Jump Path Color",
-			"description": "The dashed line showing where a click right now would take you.",
-			"default": [
-				230,
-				120,
-				255,
-				220
-			]
-		},
-		"color-click": {
-			"type": "rgba",
-			"name": "Click Marker Color",
-			"description": "Dots showing where to click on the safe route.",
-			"default": [
-				255,
-				230,
-				30,
-				255
-			]
-		},
-		"color-unknown": {
-			"type": "rgba",
-			"name": "Unknown Color",
-			"description": "Dot where the prediction stops (dual/solo portals and breakable blocks).",
-			"default": [
-				180,
-				180,
-				180,
-				220
-			]
+			"name": "Fall line color",
+			"default": [255, 140, 60, 230]
 		}
 	}
 }
