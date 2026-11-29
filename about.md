@@ -3,23 +3,29 @@
 A path finder for Geometry Dash. It looks ahead, shows you where you'll go, and clicks for you when you're about to die.
 
 ## How it works
-The mod keeps an invisible ghost copy of your icon. Every frame it copies your icon into the ghost and runs only the ghost's physics ahead, trying a few inputs: your current input, tap, hold and release. The real level is never rewound or sped up.
+The mod keeps an invisible ghost copy of your icon. Every frame it runs the ghost ahead with different inputs to find out where you'll go. The real level is never rewound or sped up.
 
 - **Green line**: your current input is safe
-- **Red line**: your current input dies (red dot = where)
-- **Blue line**: the safe path the path finder found
-- **Yellow dots**: where to click on the safe path
+- **Red line + red box**: your current input dies there
+- **Blue line**: a safe route the path finder found
+- **Yellow dots**: where to click on the safe route
+- **Grey dot**: the prediction stops at an orb, pad or portal (it won't guess past those)
 
-With **Auto Click** on, the mod takes over the button only when your input would kill you and another input would save you, then hands it back.
+## Auto Click
+When your input would kill you, the mod checks whether a click a little later would still save you. If it would, it waits. When the last good moment gets close, it clicks for you, then gives control back. It never clicks based on a guess past an orb, pad or portal.
 
-Deaths are never cancelled, so there's no noclip.
+## In a level
+- **Pause menu**: the Input Buffer button opens the settings
+- **Alt+P**: show/hide the path
+- **Alt+A**: turn auto click on/off
+- **Status line** (top-left): what's on, and how many times auto click helped
+
+You can change the keys in the settings.
 
 ## Settings
-- **Show Path** / **Auto Click**: turn each part on or off
-- **Look Ahead**: how many frames ahead to check
-- **Tap Length**: how long a tap holds
-- **Check Every**: raise this if the game lags
-- **Safe Mode**: assisted attempts don't save progress (on by default)
+Path colors, line thickness, hitbox boxes, look-ahead distance, how early auto click clicks, and how often it checks.
+
+**Safe Mode** (on by default): attempts where the mod helped don't save progress.
 
 ## Limits
-The ghost only sees solid blocks, spikes and slopes. It ignores orbs, pads, portals and triggers, and it doesn't know where moving objects will go. Platformer and 2-player levels aren't supported.
+The ghost only sees blocks, spikes and slopes. It doesn't predict orbs, pads, portals or moving objects. Platformer and 2-player levels aren't supported.
