@@ -18,7 +18,7 @@
 using namespace geode::prelude;
 
 // =============================================================================
-// Input Buffer v5: path finder + smart auto-click
+// Input Buffer v5.1: path finder + jump path + smart auto-click
 //
 // An invisible "ghost" copy of your icon is simulated ahead every frame. The
 // ghost goes through GD's own code for blocks, spikes, slopes, orbs, pads,
@@ -29,6 +29,9 @@ using namespace geode::prelude;
 //
 // Moving blocks and spikes near your path are tracked; the ghost sees them
 // where they will be (based on how they are moving right now).
+//
+// The jump path (dashed line) shows where you'd go if you clicked right now
+// (or let go, if you're already holding), with a marker where you'd land.
 //
 // Dual/solo portals and breakable blocks are not predicted ("unknown").
 //
@@ -86,6 +89,10 @@ static float settingFloat(char const* key) {
 static ccColor4F settingColor(char const* key) {
     auto c = Mod::get()->getSettingValue<ccColor4B>(key);
     return ccColor4F{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f};
+}
+
+static std::string settingString(char const* key) {
+    return Mod::get()->getSettingValue<std::string>(key);
 }
 
 // ---- objects the ghost touched: saved and put back after every prediction ------
@@ -393,6 +400,16 @@ static int formOf(PlayerObject* p) {
     return form;
 }
 
+// Jump path style: keep holding (true) or one normal click (false)?
+// Auto: hold for ship, wave and robot (holding is what matters there),
+// one click for cube, ball, UFO, spider and swing.
+static bool jumpPathHolds(PlayerObject* p) {
+    auto style = settingString("jump-style");
+    if (style == "Hold") return true;
+    if (style == "Click") return false;
+    return p->m_isShip || p->m_isDart || p->m_isRobot;
+}
+
 // Copies your icon's full physics state into the ghost.
 static void setupGhost(PlayerObject* ghost, PlayerObject* base) {
     // copyAttributes can copy trail pointers; keep each icon's own trails
@@ -523,6 +540,9 @@ struct SimResult {
     bool died = false;      // ghost died
     bool uncertain = false; // stopped at something we can't predict
     CCRect endRect;         // ghost hitbox where it stopped
+    bool landed = false;    // touched the ground again after being in the air
+    size_t landIndex = 0;   // path point where it landed
+    CCRect landRect;        // ghost hitbox where it landed
 };
 
 // plan: one entry per frame (true = button held)
@@ -689,8 +709,9 @@ class $modify(BufferPlayLayer, PlayLayer) {
             text = "Input Buffer: off";
         } else {
             text = fmt::format(
-                "Path {}  |  Auto {}  |  Assists {}{}{}",
+                "Path {}  |  Jump {}  |  Auto {}  |  Assists {}{}{}",
                 settingBool("show-path") ? "ON" : "off",
+                settingBool("show-jump") ? "ON" : "off",
                 settingBool("auto-click") ? "ON" : "off",
                 f->assists,
                 note ? "  |  " : "",
@@ -783,6 +804,7 @@ class $modify(BufferPlayLayer, PlayLayer) {
         g_simUnknown = false;
 
         bool held = isHoldingJump(g_ghost1);
+        bool wasInAir = !g_ghost1->m_isOnGround;
         size_t total = plan.size() * static_cast<size_t>(spf);
         r.steps = total;
 
@@ -816,6 +838,17 @@ class $modify(BufferPlayLayer, PlayLayer) {
             }
 
             path.push_back(g_ghost1->getPosition());
+
+            // first landing after being in the air
+            if (!r.landed) {
+                if (!g_ghost1->m_isOnGround) {
+                    wasInAir = true;
+                } else if (wasInAir) {
+                    r.landed = true;
+                    r.landIndex = path.size() - 1;
+                    r.landRect = g_ghost1->getObjectRect();
+                }
+            }
 
             if (g_simDied) {
                 r.steps = i;
@@ -885,6 +918,61 @@ class $modify(BufferPlayLayer, PlayLayer) {
         }
     }
 
+    // dashed line (the jump path), so it can't be mixed up with the other lines
+    void drawDashed(std::vector<CCPoint> const& path, ccColor4F color, float width) {
+        auto node = m_fields->pathNode;
+        if (!node || path.size() < 2) return;
+        float const dashOn = 7.f;
+        float const dashOff = 5.f;
+        bool on = true;
+        float left = dashOn; // length left in the current dash or gap
+        for (size_t i = 1; i < path.size(); i++) {
+            CCPoint a = path[i - 1];
+            CCPoint const b = path[i];
+            float dx = b.x - a.x;
+            float dy = b.y - a.y;
+            float segLen = std::sqrt(dx * dx + dy * dy);
+            if (segLen > 1500.f) continue; // teleported: no line across the gap
+            if (segLen <= 0.001f) continue;
+            float ux = dx / segLen;
+            float uy = dy / segLen;
+            while (segLen > 0.001f) {
+                float take = std::min(left, segLen);
+                CCPoint p{a.x + ux * take, a.y + uy * take};
+                if (on) node->drawSegment(a, p, width, color);
+                a = p;
+                segLen -= take;
+                left -= take;
+                if (left <= 0.001f) {
+                    on = !on;
+                    left = on ? dashOn : dashOff;
+                }
+            }
+        }
+    }
+
+    void drawJumpPath(std::vector<CCPoint> const& path, SimResult const& r, float width) {
+        auto node = m_fields->pathNode;
+        if (!node || path.empty()) return;
+        auto color = settingColor("color-jump");
+        drawDashed(path, color, width);
+
+        // where you'd land (skipped if landing is where you die)
+        bool diesOnLanding = r.died && r.landIndex + 1 >= path.size();
+        if (r.landed && !diesOnLanding && r.landIndex < path.size()) {
+            node->drawDot(path[r.landIndex], 2.5f + width, color);
+            drawBox(r.landRect, color);
+        }
+
+        if (r.died) {
+            auto death = settingColor("color-death");
+            node->drawDot(path.back(), 3.5f + width, death);
+            drawBox(r.endRect, death);
+        } else if (r.uncertain) {
+            node->drawDot(path.back(), 2.5f + width, settingColor("color-unknown"));
+        }
+    }
+
     // ---- main path finder (runs once per frame, after physics) ---------------------------------
 
     void runPathfinder() {
@@ -892,9 +980,10 @@ class $modify(BufferPlayLayer, PlayLayer) {
 
         bool enabled = settingBool("enabled");
         bool showPath = settingBool("show-path");
+        bool showJump = settingBool("show-jump");
         bool autoClick = settingBool("auto-click");
 
-        if (!enabled || (!showPath && !autoClick)) {
+        if (!enabled || (!showPath && !showJump && !autoClick)) {
             releaseControl();
             clearPath();
             updateStatus(nullptr);
@@ -976,13 +1065,35 @@ class $modify(BufferPlayLayer, PlayLayer) {
         if (yr.died && yr.steps == 0) f->instantDeaths++;
         else f->instantDeaths = 0;
 
+        // 1b) jump path: where you'd go if you clicked right now
+        //     (or let go, if the button is already held)
+        std::vector<CCPoint> jumpPath;
+        SimResult jr;
+        bool haveJump = false;
+        if (showJump && !g_botActive) {
+            // at least ~0.65s (156 physics steps), enough for a whole jump at any FPS
+            size_t minFrames = static_cast<size_t>((156 + spf - 1) / spf);
+            size_t jumpFrames = std::max(horizon, minFrames);
+            std::vector<bool> jumpPlan;
+            if (startHeld) {
+                jumpPlan.assign(jumpFrames, false);
+            } else {
+                // a normal click is about 0.08s (20 physics steps)
+                size_t clickFrames = static_cast<size_t>(std::max(1, (20 + spf - 1) / spf));
+                size_t length = jumpPathHolds(m_player1) ? HOLD_REST : clickFrames;
+                jumpPlan = makePlan(jumpFrames, false, 0, length);
+            }
+            jr = simulatePlan(jumpPlan, spf, dual, jumpPath);
+            haveJump = true;
+        }
+
         std::vector<bool> plan; // plan to draw in blue
         SimResult planResult;
         bool havePlan = false;
         bool actNow = false;    // start a new bot plan this frame
         bool keepCommitted = false;
 
-        if (!yoursSafe) {
+        if (!yoursSafe && (showPath || autoClick)) {
             size_t deathFrame = yr.steps / static_cast<size_t>(spf);
 
             // 2) if the bot is already doing something, keep doing it if it works
@@ -1057,8 +1168,12 @@ class $modify(BufferPlayLayer, PlayLayer) {
 
         // ---- draw ----
         clearPath();
+        float width = std::clamp(settingFloat("line-width"), 0.2f, 5.f);
+        if (haveJump) {
+            drawJumpPath(jumpPath, jr, width);
+            f->usedThisAttempt = true;
+        }
         if (showPath) {
-            float width = std::clamp(settingFloat("line-width"), 0.2f, 5.f);
             drawResult(
                 yoursPath, yr,
                 yoursSafe ? settingColor("color-safe") : settingColor("color-death"),
@@ -1541,6 +1656,13 @@ $on_mod(Loaded) {
         "key-toggle-path",
         [](Keybind const&, bool down, bool repeat, double) -> bool {
             if (down && !repeat) toggleSetting("show-path", "path");
+            return false;
+        }
+    );
+    listenForKeybindSettingPresses(
+        "key-toggle-jump",
+        [](Keybind const&, bool down, bool repeat, double) -> bool {
+            if (down && !repeat) toggleSetting("show-jump", "jump path");
             return false;
         }
     );
