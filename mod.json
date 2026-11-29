@@ -5,10 +5,14 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v3.0.0",
+	"version": "v4.0.0",
 	"developer": "elproramen-blip",
 	"description": "Path finder that shows where to click and clicks for you before you die.",
 	"settings": {
+		"title-main": {
+			"type": "title",
+			"name": "Main"
+		},
 		"enabled": {
 			"type": "bool",
 			"name": "Enabled",
@@ -18,30 +22,64 @@
 		"show-path": {
 			"type": "bool",
 			"name": "Show Path",
-			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe path, yellow dots = where to click.",
+			"description": "Draw the predicted path. Green = your input is safe, red = you'll die, blue = the safe path, yellow dots = where to click, grey dot = can't predict past an orb/pad/portal.",
 			"default": true
 		},
 		"auto-click": {
 			"type": "bool",
 			"name": "Auto Click",
-			"description": "Take over the button when your current input would kill you and another input would save you. Gives control back once you're safe.",
+			"description": "Take over the button when your current input would kill you and a click would save you. Gives control back once you're safe.",
 			"default": true
+		},
+		"safe-mode": {
+			"type": "bool",
+			"name": "Safe Mode",
+			"description": "If the path or auto click was used during an attempt, don't save that attempt's progress or completion.",
+			"default": true
+		},
+		"title-controls": {
+			"type": "title",
+			"name": "Controls (while playing)"
+		},
+		"key-toggle-path": {
+			"type": "keybind",
+			"name": "Toggle Path",
+			"description": "Show or hide the path while playing.",
+			"default": "Alt+P",
+			"category": "gameplay"
+		},
+		"key-toggle-auto": {
+			"type": "keybind",
+			"name": "Toggle Auto Click",
+			"description": "Turn auto click on or off while playing.",
+			"default": "Alt+A",
+			"category": "gameplay"
+		},
+		"show-status": {
+			"type": "bool",
+			"name": "Show Status Line",
+			"description": "Show a small line in the top-left corner with what's on and how many times auto click helped this attempt.",
+			"default": true
+		},
+		"title-path-finder": {
+			"type": "title",
+			"name": "Path Finder"
 		},
 		"lookahead": {
 			"type": "int",
 			"name": "Look Ahead (frames)",
-			"description": "How far ahead the path finder checks. Higher sees danger earlier but uses a bit more CPU.",
+			"description": "How far ahead to predict. Higher sees danger earlier but uses more CPU.",
 			"default": 30,
 			"min": 4,
 			"max": 120
 		},
-		"tap-length": {
+		"click-margin": {
 			"type": "int",
-			"name": "Tap Length (frames)",
-			"description": "How long a 'tap' holds the button when the path finder tries tapping.",
-			"default": 3,
-			"min": 1,
-			"max": 30
+			"name": "Click Early (frames)",
+			"description": "Auto click waits until this many frames before the last moment that still saves you. Higher = clicks earlier (safer if the game stutters).",
+			"default": 2,
+			"min": 0,
+			"max": 10
 		},
 		"check-every": {
 			"type": "int",
@@ -51,11 +89,53 @@
 			"min": 1,
 			"max": 10
 		},
-		"safe-mode": {
+		"title-look": {
+			"type": "title",
+			"name": "Look"
+		},
+		"line-width": {
+			"type": "float",
+			"name": "Line Thickness",
+			"description": "How thick the path lines are.",
+			"default": 1.0,
+			"min": 0.2,
+			"max": 5.0
+		},
+		"show-hitbox": {
 			"type": "bool",
-			"name": "Safe Mode",
-			"description": "If the path or auto click was used during an attempt, don't save that attempt's progress or completion.",
+			"name": "Show End Hitbox",
+			"description": "Draw your hitbox at the end of each path (or where you'd die).",
 			"default": true
+		},
+		"color-safe": {
+			"type": "rgba",
+			"name": "Safe Path Color",
+			"description": "Your path when it's safe.",
+			"default": [60, 255, 90, 230]
+		},
+		"color-death": {
+			"type": "rgba",
+			"name": "Death Path Color",
+			"description": "Your path when it would kill you.",
+			"default": [255, 70, 70, 230]
+		},
+		"color-bot": {
+			"type": "rgba",
+			"name": "Safe Route Color",
+			"description": "The safe route the path finder found.",
+			"default": [60, 180, 255, 230]
+		},
+		"color-click": {
+			"type": "rgba",
+			"name": "Click Marker Color",
+			"description": "Dots showing where to click on the safe route.",
+			"default": [255, 230, 30, 255]
+		},
+		"color-unknown": {
+			"type": "rgba",
+			"name": "Unknown Color",
+			"description": "Dot where the prediction stops at an orb, pad or portal.",
+			"default": [180, 180, 180, 220]
 		}
 	}
 }
