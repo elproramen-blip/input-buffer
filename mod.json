@@ -5,7 +5,7 @@
 	},
 	"id": "elproramen.input-buffer",
 	"name": "Input Buffer",
-	"version": "v2.1.0",
+	"version": "v3.0.0",
 	"developer": "elproramen-blip",
 	"description": "Path finder that shows where to click and clicks for you before you die.",
 	"settings": {
@@ -30,8 +30,8 @@
 		"lookahead": {
 			"type": "int",
 			"name": "Look Ahead (frames)",
-			"description": "How far ahead the path finder checks. Higher sees danger earlier but uses more CPU.",
-			"default": 24,
+			"description": "How far ahead the path finder checks. Higher sees danger earlier but uses a bit more CPU.",
+			"default": 30,
 			"min": 4,
 			"max": 120
 		},
