@@ -147,7 +147,7 @@ function start(overrides = {}) {
 
   const secure = Boolean(config.tlsCert && config.tlsKey);
   let tunnelUrl = null;
-  hub.urls = () => ({ lan: lanUrls(config.publicPort, secure), tunnel: tunnelUrl });
+  hub.urls = () => ({ lan: lanUrls(config.publicPort, secure), tunnel: tunnelUrl, site: config.siteUrl });
 
   // ---- public server
   const publicHandler = staticHandler(config.publicDir, { allowHost: false });

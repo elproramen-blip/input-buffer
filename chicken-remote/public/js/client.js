@@ -1,13 +1,16 @@
 // Chromebook / browser client.
 import {
   $, toast, fmtBitrate, timeAgo, RESOLUTIONS, FPS_OPTIONS, BITRATE_OPTIONS, DEFAULT_QUALITY,
-  preferCodecs, probeHardware, createChannels, wsUrl,
-} from '/js/common.js';
-import { InputCapture } from '/js/input.js';
-import { StatsMonitor, rateQuality } from '/js/stats.js';
+  preferCodecs, probeHardware, createChannels, wsUrl, normalizeServer,
+} from './common.js';
+import { InputCapture } from './input.js';
+import { StatsMonitor, rateQuality } from './stats.js';
 
-const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName' };
+const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName', server: 'cr.server' };
 const SS = { session: 'cr.session' };
+// "site" = this page is hosted on GitHub Pages and talks to the laptop by its
+// computer address; otherwise it is served by the laptop itself (same origin).
+const SITE_MODE = document.querySelector('meta[name="cr-mode"]')?.content === 'site';
 
 const prefs = Object.assign({
   quality: { ...DEFAULT_QUALITY }, mode: 'game', sensitivity: 1, rawMouse: true, volume: 1, showStats: true,
@@ -18,8 +21,12 @@ const app = {
   ws: null,
   wsBackoff: 500,
   wsTimer: null,
+  wsFails: 0,
+  server: null,         // site mode: wss://…/ws of the laptop
+  serverName: '',       // site mode: what the user typed, e.g. the tunnel words
+  pendingJoin: false,   // site mode: send the join as soon as the socket opens
   creds: null,          // { code, password, name } kept in memory only
-  session: safeJson(sessionStorage.getItem(SS.session)), // { code, sessionId, resumeToken, hostName }
+  session: safeJson(sessionStorage.getItem(SS.session)), // { code, sessionId, resumeToken, hostName, server, serverName }
   iceServers: [],
   view: 'dashboard',
   pc: null,
@@ -69,27 +76,80 @@ function setStatus(kind, text) {
 }
 
 // ============================================================== signaling
+function signalingUrl() { return SITE_MODE ? app.server : wsUrl('/ws'); }
+
 function openWs() {
   clearTimeout(app.wsTimer);
-  const ws = new WebSocket(wsUrl('/ws'));
+  const url = signalingUrl();
+  if (!url) {
+    setStatus('warn', 'Enter your computer address');
+    $('#st-server').textContent = 'Not connected';
+    return;
+  }
+  let ws;
+  try { ws = new WebSocket(url); } catch {
+    setStatus('bad', 'Invalid computer address');
+    return;
+  }
   app.ws = ws;
+  let opened = false;
   ws.onopen = () => {
+    opened = true;
     app.wsBackoff = 500;
+    app.wsFails = 0;
     $('#st-server').textContent = 'Online';
     // Resume an approved session after a signaling drop or page reload.
-    if (app.session) send({ type: 'resume', code: app.session.code, sessionId: app.session.sessionId, resumeToken: app.session.resumeToken });
+    if (app.session) {
+      send({ type: 'resume', code: app.session.code, sessionId: app.session.sessionId, resumeToken: app.session.resumeToken });
+    } else if (app.pendingJoin && app.creds) {
+      app.pendingJoin = false;
+      send({ type: 'join', ...app.creds });
+    }
   };
   ws.onmessage = (e) => onServer(JSON.parse(e.data));
   ws.onclose = () => {
     if (app.ws !== ws) return;
-    setStatus('bad', 'Server unreachable, retrying…');
+    app.wsFails++;
+    const where = SITE_MODE ? `"${app.serverName}"` : 'the server';
+    setStatus('bad', opened ? `Lost connection to ${where}, retrying…` : `Can't reach ${where}`);
     $('#st-server').textContent = 'Offline';
+    $('#st-host').textContent = '-';
     if (app.view === 'stream' && !peerConnected()) reconnectOverlay('Connection lost', 'Reconnecting to the host…');
     else if (app.view === 'stream') toast('Signaling reconnecting… (stream still running)');
-    if (app.view === 'connecting' && !app.session) { show('dashboard'); dashAlert('Lost connection to the server.'); }
+    if (app.view === 'connecting' && !app.session && !app.rejoinTimer) {
+      app.pendingJoin = false;
+      app.creds = null;
+      show('dashboard');
+      dashAlert(SITE_MODE && !opened
+        ? `Couldn't reach your computer at "${app.serverName}". Make sure start-host-anywhere.bat is running on your laptop and that the address matches its host panel (it changes every time the laptop starts).`
+        : 'Lost connection to the server.');
+    }
+    // Site mode: stop retrying an address that never answered (most likely an old tunnel).
+    if (SITE_MODE && !opened && !app.session && !app.rejoinTimer && app.wsFails >= 3) return;
     app.wsTimer = setTimeout(openWs, app.wsBackoff);
     app.wsBackoff = Math.min(8000, app.wsBackoff * 2);
   };
+}
+
+// Site mode: switch to (or reconnect to) a computer address.
+function useServer(parsed) {
+  const same = parsed.url === app.server;
+  app.server = parsed.url;
+  app.serverName = parsed.name;
+  localStorage.setItem(LS.server, parsed.name);
+  $('#st-address').textContent = parsed.name;
+  if (same && app.ws && app.ws.readyState <= WebSocket.OPEN) {
+    if (app.ws.readyState === WebSocket.OPEN && app.pendingJoin && app.creds) {
+      app.pendingJoin = false;
+      send({ type: 'join', ...app.creds });
+    }
+    return; // still connecting: onopen sends the pending join
+  }
+  if (app.ws) { const old = app.ws; app.ws = null; old.close(); }
+  app.wsFails = 0;
+  app.wsBackoff = 500;
+  setStatus('warn', `Connecting to "${parsed.name}"…`);
+  openWs();
 }
 
 function send(msg) {
@@ -106,7 +166,7 @@ function onServer(msg) {
     case 'auth-failed':
       app.creds = null;
       show('dashboard');
-      openJoin(null, msg.message);
+      openJoin(null, msg.message, app.serverName);
       return;
     case 'waiting-approval':
       connecting(`Waiting for ${msg.hostName} to approve…`, 'Click "Approve" on the host computer.');
@@ -148,11 +208,14 @@ function onServer(msg) {
 function onApproved(msg) {
   stopRejoin();
   const code = app.session?.code || app.creds?.code;
-  app.session = { code, sessionId: msg.sessionId, resumeToken: msg.resumeToken, hostName: msg.hostName };
+  app.session = {
+    code, sessionId: msg.sessionId, resumeToken: msg.resumeToken, hostName: msg.hostName,
+    server: app.server, serverName: app.serverName,
+  };
   sessionStorage.setItem(SS.session, JSON.stringify(app.session));
   app.iceServers = msg.iceServers || [];
   app.inputEnabled = msg.inputEnabled !== false;
-  addRecent(code, msg.hostName);
+  addRecent(code, msg.hostName, SITE_MODE ? app.serverName : '');
   $('#hud-host').textContent = msg.hostName;
   document.title = `${msg.hostName} · Chicken Remote`;
   if (app.view !== 'stream') {
@@ -495,10 +558,10 @@ function leave() {
 
 // ============================================================ dashboard
 function recent() { return safeJson(localStorage.getItem(LS.recent)) || []; }
-function addRecent(code, hostName) {
+function addRecent(code, hostName, server = '') {
   if (!code) return;
-  const list = recent().filter((r) => r.code !== code);
-  list.unshift({ code, hostName, last: Date.now() });
+  const list = recent().filter((r) => r.code !== code && !(hostName && r.hostName === hostName));
+  list.unshift({ code, hostName, server, last: Date.now() });
   localStorage.setItem(LS.recent, JSON.stringify(list.slice(0, 6)));
   renderRecent();
 }
@@ -511,8 +574,8 @@ function renderRecent() {
     const li = document.createElement('li');
     li.innerHTML = '<span class="dot good"></span><div class="grow"><strong></strong><span class="meta"></span></div><button class="btn ghost small" title="Remove">✕</button>';
     li.querySelector('strong').textContent = r.hostName || 'Computer';
-    li.querySelector('.meta').textContent = `${r.code} · ${timeAgo(r.last)}`;
-    li.onclick = () => openJoin(r.code);
+    li.querySelector('.meta').textContent = `${r.code}${r.server ? ` · ${r.server}` : ''} · ${timeAgo(r.last)}`;
+    li.onclick = () => openJoin(r.code, null, r.server);
     li.querySelector('button').onclick = (e) => {
       e.stopPropagation();
       localStorage.setItem(LS.recent, JSON.stringify(recent().filter((x) => x.code !== r.code)));
@@ -522,7 +585,7 @@ function renderRecent() {
   }));
 }
 
-function openJoin(code, error) {
+function openJoin(code, error, server) {
   $('#join-modal').hidden = false;
   $('#join-error').innerHTML = '';
   if (error) {
@@ -532,9 +595,11 @@ function openJoin(code, error) {
     $('#join-error').append(div);
   }
   if (code) $('#j-code').value = code;
+  if (SITE_MODE) $('#j-server').value = server || $('#j-server').value || app.serverName || localStorage.getItem(LS.server) || '';
   $('#j-name').value = localStorage.getItem(LS.name) || 'Chromebook';
   $('#j-password').value = '';
-  ($('#j-code').value ? $('#j-password') : $('#j-code')).focus();
+  const first = SITE_MODE && !$('#j-server').value ? '#j-server' : $('#j-code').value ? '#j-password' : '#j-code';
+  $(first).focus();
 }
 
 $('#j-code').addEventListener('input', (e) => {
@@ -546,11 +611,22 @@ $('#join-form').addEventListener('submit', (e) => {
   const code = $('#j-code').value.trim();
   const password = $('#j-password').value;
   const name = $('#j-name').value.trim() || 'Chromebook';
-  if (code.replace(/-/g, '').length !== 8) return openJoin(code, 'The room code has 8 characters, like ABCD-EFGH.');
+  let server = null;
+  if (SITE_MODE) {
+    server = normalizeServer($('#j-server').value, location.protocol);
+    if (server.error) return openJoin(code, server.error, $('#j-server').value);
+  }
+  if (code.replace(/-/g, '').length !== 8) return openJoin(code, 'The room code has 8 characters, like ABCD-EFGH.', $('#j-server').value);
   localStorage.setItem(LS.name, name);
   $('#join-modal').hidden = true;
   clearSession();
   app.creds = { code, password, name };
+  if (SITE_MODE) {
+    connecting(`Connecting to ${server.name}…`, 'Checking room code and password.');
+    app.pendingJoin = true;
+    useServer(server);
+    return;
+  }
   connecting('Checking room code and password…');
   if (!send({ type: 'join', ...app.creds })) {
     show('dashboard');
@@ -559,9 +635,9 @@ $('#join-form').addEventListener('submit', (e) => {
 });
 $('#j-cancel').onclick = () => { $('#join-modal').hidden = true; };
 $('#btn-join').onclick = () => openJoin('');
-$('#btn-connect').onclick = () => openJoin(recent()[0]?.code || '');
+$('#btn-connect').onclick = () => openJoin(recent()[0]?.code || '', null, recent()[0]?.server);
 $('#btn-create').onclick = () => {
-  if (['localhost', '127.0.0.1'].includes(location.hostname)) {
+  if (!SITE_MODE && ['localhost', '127.0.0.1'].includes(location.hostname)) {
     location.href = `http://localhost:${Number(location.port || 80) + 1}/`;
     return;
   }
@@ -592,6 +668,34 @@ function capabilities() {
 // ================================================================== boot
 renderRecent();
 capabilities();
+// A "Chromebook link" from the host panel: …/app/#server=<address>&code=<room code>.
+// The room code is removed from the address bar once read.
+function readLinkFragment() {
+  const frag = new URLSearchParams(location.hash.slice(1));
+  if (!frag.get('server') && !frag.get('code')) return null;
+  history.replaceState(null, '', location.pathname + location.search);
+  return { server: frag.get('server') || '', code: frag.get('code') || '' };
+}
+let linkPrefill = null;
+if (SITE_MODE) {
+  for (const sel of ['#j-server-field', '#st-address-row', '#create-download']) $(sel).hidden = false;
+  linkPrefill = readLinkFragment();
+  // Pasting a link into a tab that already has the app open only changes the
+  // fragment (no reload), so handle that too.
+  window.addEventListener('hashchange', () => {
+    const link = readLinkFragment();
+    if (!link || app.view !== 'dashboard') return;
+    const parsed = normalizeServer(link.server, location.protocol);
+    if (!parsed.error) useServer(parsed);
+    openJoin(link.code, null, link.server);
+  });
+  const saved = app.session?.server
+    ? { url: app.session.server, name: app.session.serverName }
+    : normalizeServer(linkPrefill?.server || localStorage.getItem(LS.server) || '', location.protocol);
+  if (!saved.error) { app.server = saved.url; app.serverName = saved.name; }
+  $('#st-address').textContent = app.serverName || 'Not set';
+}
 if (app.session) connecting('Resuming your session…');
 else show('dashboard');
 openWs();
+if (linkPrefill && !app.session) openJoin(linkPrefill.code, null, linkPrefill.server);

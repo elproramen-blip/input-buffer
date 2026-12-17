@@ -61,7 +61,16 @@
           <button class="btn ghost small" id="close-room">Close room</button>
         </div>
         <hr style="border:0;border-top:1px solid var(--line);margin:18px 0">
-        <h3>Open on the Chromebook</h3>
+        <h3>Connect from the Chromebook</h3>
+        <div class="address-block" id="address-block" hidden>
+          <p>On the Chromebook open <a id="site-link" target="_blank" rel="noopener"></a> and enter:</p>
+          <div class="kv"><span>Computer address</span></div>
+          <div class="computer-address" id="computer-address"></div>
+          <div class="row">
+            <button class="btn small" id="copy-address">Copy address</button>
+            <button class="btn ghost small" id="copy-link">Copy Chromebook link</button>
+          </div>
+        </div>
         <div class="urls" id="urls"></div>
         <p id="tunnel-hint" style="margin-top:10px;font-size:13px"></p>
       </div>

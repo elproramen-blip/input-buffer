@@ -25,6 +25,28 @@ Play the games on your Windows gaming laptop from a Chromebook, using nothing bu
 Video goes **directly** between the two machines whenever possible (peer-to-peer). Only the small connection
 setup messages go through the server.
 
+## Website
+
+- **Website:** <https://elproramen-blip.github.io/input-buffer/>
+- **Chromebook app:** <https://elproramen-blip.github.io/input-buffer/app/>
+
+The Chromebook app on the website is the same page the laptop serves, hosted by GitHub, so its address never
+changes and you can bookmark it. You enter the laptop's **computer address** from the host panel (for example
+`seasonal-deck-organisms-sf`), the room code and the password. The host panel's **Copy Chromebook link** button
+copies a link that fills in the address and room code for you.
+
+The website app needs `start-host-anywhere.bat`: Chrome only lets an `https://` page reach the laptop through the
+tunnel's secure address. On the same Wi-Fi without the tunnel, open the `http://192.168.x.x:8080` link from the
+host panel instead.
+
+**Turning the website on (one time, repository owner):** on GitHub open the repository → **Settings → Pages**.
+Under *Build and deployment* pick **Source: Deploy from a branch**, **Branch: `claude/kind-pascal-5igs3j`**, folder
+**`/docs`**, and click **Save**. The site is live a minute or two later. If you merge this branch into `main`,
+pick `main` and `/docs` there instead.
+
+The files in `../docs/` are generated. Edit `site/` (landing page) or `public/` (app) and run
+`npm run build:site`; `npm test` fails while `docs/` is out of date.
+
 ---
 
 ## What you need on the Windows laptop, and why
@@ -74,7 +96,11 @@ chicken-remote/
 │   ├── js/stats.js              ← FPS, ping, bitrate, loss, quality rating
 │   ├── js/common.js             ← quality ladder, adaptive controller, codec preference, WebCodecs probe
 │   └── host/host.html, host.js  ← host control panel (only reachable from the laptop itself)
+├── site/                        ← GitHub website: landing page, its CSS and screenshots
+├── scripts/build-site.js        ← builds ../docs (landing page + Chromebook app) for GitHub Pages
 └── test/                        ← automated tests (see Testing)
+
+../docs/                         ← generated website that GitHub Pages serves (npm run build:site)
 ```
 
 ---
@@ -97,15 +123,18 @@ chicken-remote/
 1. Double-click **`start-host.bat`** (same Wi-Fi) or **`start-host-anywhere.bat`** (school or any other network).
    - First start: it installs dependencies (about 10 s). If Windows Firewall asks about Node.js, allow **Private networks**.
 2. The host panel opens at `http://localhost:8081`. Choose a password and click **Create Room**.
-3. Note the **room code** (e.g. `K7QM-3XRA`) and the link under *Open on the Chromebook*:
+3. Note the **room code** (e.g. `K7QM-3XRA`) and what *Connect from the Chromebook* shows:
+   - *Anywhere* (`start-host-anywhere.bat`): the **computer address**, e.g. `seasonal-deck-organisms-sf`. It shows
+     up a few seconds after start and changes every time you start. **Copy Chromebook link** copies a link to the
+     website app with the address and room code filled in.
    - *Same Wi-Fi*: `http://192.168.x.x:8080`
-   - *Anywhere*: `https://something.trycloudflare.com` (shows up a few seconds after start; it changes every
-     time you start the tunnel)
 4. Start your game. Windowed or **borderless** fullscreen works best (see [Gaming tips](#gaming-tips)).
 
 **On the Chromebook**
 
-1. Open the link in Chrome and click **Join Room**. Enter the code, the password and a device name.
+1. Open <https://elproramen-blip.github.io/input-buffer/app/> (or the link you copied, or on the same Wi-Fi the
+   `http://192.168.x.x:8080` link) and click **Join Room**. Enter the computer address (website only), the code,
+   the password and a device name.
 2. On the laptop, a **Connection request** pops up. Click **Approve & share screen**, choose **Entire screen**
    and tick **Also share system audio**.
 3. The stream starts. Click the video to capture the mouse, and press **Fullscreen** in the top bar.
@@ -173,6 +202,8 @@ bitrate (auto or 3 to 40 Mbps), content type (Gaming = keep frame rate, Desktop 
 - **Always visible**: red **REMOTE CONTROL ACTIVE** bar on the laptop screen (always on top, click-through), red
   banner + tab title in the host panel, Chrome's own "sharing your screen" indicator. **Ctrl+Alt+Shift+X** on the
   laptop keyboard kills the session instantly; all held keys and buttons are released on every disconnect.
+- **The website is only files.** GitHub serves the page and nothing else: your password and the stream go from
+  Chrome straight to your laptop, never through GitHub.
 - One controlling device at a time. Approving a new one disconnects the old one (you're warned first).
 - Reconnect tokens are 256-bit, single-use (rotated on every resume) and expire after `RESUME_GRACE_SECONDS`.
   You can turn quick reconnect off in the host panel; then every reconnect needs approval.
@@ -219,7 +250,10 @@ checkbox lets you test the relay.
 | `Input: dryrun (not injecting)` in the host panel | You're not on Windows, or `INPUT_BACKEND=dryrun` is set in `.env`. |
 | Keys work in Notepad but not in a game | Run `start-host.bat` as administrator (game is elevated) or the game uses anti-cheat that blocks injected input. |
 | "Room code or password is incorrect" | Check the code on the host panel. After 5 tries wait 15 min. |
-| No "Anywhere" link | `cloudflared` isn't installed or the tunnel is blocked. Check the console window. |
+| No "Anywhere" link / no computer address | `cloudflared` isn't installed or the tunnel is blocked. Check the console window. |
+| Website says *Couldn't reach your computer at "…"* | Start the laptop with `start-host-anywhere.bat`. The address changes on every start, so check it in the host panel. |
+| Website says it can only use the secure https address | You entered the `http://192.168…` link. Enter the computer address instead, or open the `http://192.168…` link itself. |
+| github.io page shows 404 | GitHub Pages isn't turned on yet: see [Website](#website). |
 | Stream stuck on "Starting stream…" | Peer-to-peer is blocked. Configure TURN (above). |
 | No sound | When approving, tick **Also share system audio**, choose *Entire screen*, then click the video once on the Chromebook. |
 | Stuttery video | Lower resolution to 720p, leave Auto-adjust on, check *Packet loss* in Stats. |
@@ -231,8 +265,13 @@ checkbox lets you test the relay.
 npm install
 npm test                      # unit + server integration tests (auth, signaling, approval, rate limits, reconnect, input)
 npm install --no-save playwright && npx playwright install chromium
-npm run test:e2e              # real Chromium host + client: video, H.264, keyboard, mouse, quality, reconnect
+npm run test:e2e              # real Chromium host + client: video, H.264, keyboard, mouse, quality, reconnect, website
+npm run build:site            # rebuild ../docs (the GitHub website) after changing site/ or public/
+SITE_IMG_DIR=site/img npm run test:e2e   # also re-take the website screenshots, then build:site again
 ```
+
+The website test serves `docs/` the way GitHub Pages does and connects through a stand-in
+`*.trycloudflare.com` address over `wss://`, using a self-signed certificate (needs `openssl`).
 
 On Linux/macOS the server uses the dry-run input backend automatically, so you can test everything except the
 actual Windows input injection.

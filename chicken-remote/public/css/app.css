@@ -30,6 +30,7 @@ body {
     radial-gradient(1200px 600px at 85% -10%, rgba(255, 138, 31, 0.10), transparent 60%),
     radial-gradient(900px 500px at -10% 110%, rgba(56, 214, 255, 0.07), transparent 60%),
     var(--bg);
+  background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
 }
 [hidden] { display: none !important; }
@@ -101,6 +102,7 @@ input[type=text], input[type=password], select {
   background: #0c0f17; color: var(--text); font: 15px var(--font);
 }
 input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+label.field small.hint { display: block; color: var(--muted); font-size: 12px; margin-top: 6px; line-height: 1.4; }
 input.code-input { font-family: var(--mono); font-size: 22px; letter-spacing: 4px; text-transform: uppercase; text-align: center; }
 input[type=range] { width: 100%; accent-color: var(--accent); }
 .check { display: flex; align-items: center; gap: 10px; font-size: 14px; margin: 10px 0; cursor: pointer; }
@@ -168,6 +170,8 @@ body.streaming { overflow: hidden; background: #000; }
   box-shadow: var(--shadow); transition: transform .2s ease, opacity .2s ease; backdrop-filter: blur(8px);
 }
 .hud-top.hide { transform: translate(-50%, -120%); opacity: 0; pointer-events: none; }
+.hud-top { flex-wrap: wrap; justify-content: center; max-width: calc(100vw - 16px); width: max-content; }
+.hud-top .live, .hud-btn { white-space: nowrap; }
 .hud-top .live { color: var(--bad); font-weight: 700; font-size: 12px; letter-spacing: 1px; display: flex; align-items: center; gap: 6px; padding: 0 6px; }
 .hud-btn {
   background: transparent; border: 1px solid transparent; color: var(--text); border-radius: 8px;
@@ -217,6 +221,12 @@ body.streaming { overflow: hidden; background: #000; }
 }
 
 /* ---------- host panel ---------- */
+.computer-address {
+  font: 700 22px/1.25 var(--mono); color: var(--cyan); word-break: break-all;
+  margin: 6px 0 12px; text-shadow: 0 0 18px rgba(56, 214, 255, .25); user-select: all;
+}
+.address-block { padding: 14px; border-radius: 12px; border: 1px solid var(--line); background: #0c0f17; margin-bottom: 14px; }
+.address-block p { margin: 0 0 4px; }
 .room-code {
   font: 700 44px/1 var(--mono); letter-spacing: 6px; color: var(--accent-2);
   text-shadow: 0 0 24px var(--accent-glow); margin: 10px 0 14px; user-select: all;

@@ -6,8 +6,9 @@
   "private": true,
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test test/unit.test.js test/signaling.test.js",
-    "test:e2e": "node --test test/e2e.test.js"
+    "test": "node scripts/build-site.js --check && node --test test/unit.test.js test/signaling.test.js",
+    "test:e2e": "node --test test/e2e.test.js",
+    "build:site": "node scripts/build-site.js"
   },
   "engines": {
     "node": ">=18.17"

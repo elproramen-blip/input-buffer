@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0a0c12">
   <title>Chicken Remote</title>
-  <link rel="icon" href="/img/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/css/app.css">
-  <script type="module" src="/js/client.js"></script>
+  <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/client.js"></script>
 </head>
 <body>
 
@@ -15,7 +15,7 @@
 <div class="app" id="view-dashboard">
   <header class="topbar">
     <div class="brand">
-      <img src="/img/logo.svg" alt="" width="42" height="42">
+      <img src="img/logo.svg" alt="" width="42" height="42">
       <div>
         <h1>Chicken <span>Remote</span></h1>
         <small>Play your PC from any Chrome browser</small>
@@ -52,6 +52,7 @@
     </section>
     <section class="card">
       <h3>Connection status</h3>
+      <div class="kv" id="st-address-row" hidden><span>Computer address</span><b id="st-address">Not set</b></div>
       <div class="kv"><span>Signaling server</span><b id="st-server">Connecting…</b></div>
       <div class="kv"><span>Host computer</span><b id="st-host">-</b></div>
       <div class="kv"><span>Secure connection (HTTPS)</span><b id="st-https">-</b></div>
@@ -137,6 +138,10 @@
     <h2>Join a room</h2>
     <p>Get the room code and password from the host control panel on your computer.</p>
     <div id="join-error"></div>
+    <label class="field" id="j-server-field" hidden><span>Computer address</span>
+      <input type="text" id="j-server" placeholder="seasonal-deck-organisms-sf" maxlength="200" spellcheck="false" autocapitalize="off" autocomplete="off">
+      <small class="hint">Shown in the host panel on your laptop. It changes each time the laptop starts.</small>
+    </label>
     <label class="field"><span>Room code</span><input class="code-input" type="text" id="j-code" placeholder="ABCD-EFGH" maxlength="9" required autocapitalize="characters" spellcheck="false"></label>
     <label class="field"><span>Password</span><input type="password" id="j-password" required maxlength="128" autocomplete="current-password"></label>
     <label class="field"><span>This device's name</span><input type="text" id="j-name" maxlength="40" placeholder="School Chromebook"></label>
@@ -157,6 +162,8 @@
       <li>Set a password and click <b>Create Room</b>.</li>
       <li>Back here, click <b>Join Room</b> and enter the code.</li>
     </ol>
+    <p id="create-download" hidden>New here? Read the <a href="../#setup">setup guide</a> or
+      <a href="https://github.com/elproramen-blip/input-buffer/archive/refs/heads/claude/kind-pascal-5igs3j.zip">download Chicken Remote for Windows</a>.</p>
     <div class="actions"><button class="btn" id="create-ok">Got it</button></div>
   </div>
 </div>

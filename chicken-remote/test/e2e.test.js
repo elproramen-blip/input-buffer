@@ -248,3 +248,202 @@ test('host restart: client keeps retrying, host re-approves, stream resumes; res
     await app.stop();
   }
 });
+
+// ---------------------------------------------------------------------------
+// The GitHub Pages website, exactly as used in production: the site is served
+// over HTTPS as elproramen-blip.github.io and the laptop is reached through a
+// "trycloudflare" address over WSS. Both host names are mapped to local test
+// servers with a self-signed certificate.
+//   SITE_IMG_DIR=site/img npm run test:e2e   also regenerates the site screenshots
+const fs = require('fs');
+const os = require('os');
+const https = require('https');
+const { execFileSync } = require('child_process');
+
+const TUNNEL_NAME = 'seasonal-deck-organisms-sf';
+const TUNNEL_HOST = `${TUNNEL_NAME}.trycloudflare.com`;
+const PAGES_HOST = 'elproramen-blip.github.io';
+const SITE_IMG_DIR = process.env.SITE_IMG_DIR ? path.resolve(process.env.SITE_IMG_DIR) : '';
+
+function selfSignedCert() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-cert-'));
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+    '-addext', `subjectAltName=DNS:${TUNNEL_HOST},DNS:${PAGES_HOST},DNS:localhost`,
+    '-keyout', path.join(dir, 'key.pem'), '-out', path.join(dir, 'cert.pem')], { stdio: 'ignore' });
+  return { cert: path.join(dir, 'cert.pem'), key: path.join(dir, 'key.pem') };
+}
+
+// Mimics GitHub Pages: docs/ served under /input-buffer/.
+function pagesServer(tls, port, addr) {
+  const docs = path.resolve(__dirname, '..', '..', 'docs');
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.png': 'image/png' };
+  const server = https.createServer({ cert: fs.readFileSync(tls.cert), key: fs.readFileSync(tls.key) }, (req, res) => {
+    let p = decodeURIComponent(new URL(req.url, 'https://x').pathname);
+    if (p === '/input-buffer') { res.writeHead(301, { Location: '/input-buffer/' }); return res.end(); }
+    if (!p.startsWith('/input-buffer/')) { res.writeHead(404); return res.end(); }
+    p = p.slice('/input-buffer'.length);
+    if (p.endsWith('/')) p += 'index.html';
+    const file = path.join(docs, p);
+    if (!file.startsWith(docs + path.sep)) { res.writeHead(403); return res.end(); }
+    fs.readFile(file, (err, data) => {
+      if (err) { res.writeHead(404); return res.end('Not found'); }
+      res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' });
+      res.end(data);
+    });
+  });
+  return new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, addr, () => resolve(server)); });
+}
+
+// Prefer the real URL shape (https://user.github.io/repo/ on port 443) using a second loopback
+// address, since 127.0.0.1:443 is taken by the "tunnel"; fall back to port 8443.
+async function listenPages(tls) {
+  let last;
+  for (const [addr, port] of [['127.0.0.2', 443], ['127.0.0.1', 8443]]) {
+    try { return { server: await pagesServer(tls, port, addr), addr, port }; } catch (err) { last = err; }
+  }
+  throw last;
+}
+
+test('GitHub Pages website: landing page, computer address over wss, link prefill, reload resume', { timeout: 150000 }, async (t) => {
+  let tls;
+  try { tls = selfSignedCert(); } catch { return t.skip('openssl not available'); }
+  const backend = new DryRunBackend();
+  // The "tunnel" side: the real public server with TLS on 443.
+  const app = start({
+    publicPort: 443, hostPort: 0, publicBind: '127.0.0.1', openBrowser: false, tunnel: 'off',
+    hostPassword: '', backend, log: () => {}, stunUrls: [], tlsCert: tls.cert, tlsKey: tls.key,
+  });
+  let pages, pagesAddr, pagesPort;
+  try {
+    await app.ready;
+    ({ server: pages, addr: pagesAddr, port: pagesPort } = await listenPages(tls));
+  } catch (err) {
+    await app.stop().catch(() => {});
+    return t.skip(`cannot listen on 443/8443 (${err.code || err.message})`);
+  }
+  const siteBase = `https://${PAGES_HOST}${pagesPort === 443 ? '' : `:${pagesPort}`}/input-buffer/`;
+  app.hub.urls = () => ({ lan: [], tunnel: `https://${TUNNEL_HOST}`, site: siteBase });
+
+  // Talk to the mapped hosts directly, never through an HTTP(S) proxy from the environment.
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/_proxy$/i.test(k)) delete env[k];
+  const browser = await chromium.launch({
+    env,
+    args: ['--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--no-proxy-server',
+      '--ignore-certificate-errors', '--disable-features=UseDnsHttpsSvcb,EncryptedClientHello',
+      `--host-resolver-rules=MAP ${TUNNEL_HOST} 127.0.0.1,MAP ${PAGES_HOST} ${pagesAddr}`],
+  });
+  const scale = SITE_IMG_DIR ? 2 : 1;
+  const errors = [];
+  try {
+    const host = await (await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: scale })).newPage();
+    const client = await (await browser.newContext({ viewport: { width: 1366, height: 768 }, deviceScaleFactor: scale, ignoreHTTPSErrors: true })).newPage();
+    for (const [n, p] of [['host', host], ['client', client]]) {
+      p.on('pageerror', (e) => errors.push(`${n}: ${e.message}`));
+      p.on('console', (m) => {
+        if (m.type() !== 'error') return;
+        if (SITE_IMG_DIR && /Failed to load resource/.test(m.text())) return; // screenshots don't exist yet
+        errors.push(`${n} console: ${m.text()}`);
+      });
+    }
+    const jpg = (page, name) => SITE_IMG_DIR && page.screenshot({ path: path.join(SITE_IMG_DIR, `${name}.jpg`), type: 'jpeg', quality: 80 });
+
+    // ---- laptop: room + computer address + Chromebook link
+    await host.goto(`http://localhost:${app.config.hostPort}/?testpattern`);
+    await host.waitForSelector('#setup-form:not([hidden])');
+    await host.fill('#host-name', 'Acer Nitro V 15');
+    await host.fill('#password', 'chicken123');
+    await host.fill('#password2', 'chicken123');
+    await host.click('#setup-form button[type=submit]');
+    await host.waitForSelector('#address-block:not([hidden])');
+    assert.equal(await host.textContent('#computer-address'), TUNNEL_NAME);
+    const code = (await host.textContent('#room-code')).trim();
+    const link = await host.evaluate(() => window.__host.chromebookLink());
+    assert.equal(link, `${siteBase}app/#server=${TUNNEL_NAME}&code=${code}`);
+
+    // ---- landing page on "GitHub Pages"
+    await client.goto(siteBase);
+    assert.match(await client.title(), /Chicken Remote/);
+    const h1Size = await client.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.hero h1')).fontSize));
+    assert.ok(h1Size > 30, 'site.css applied');
+    if (!SITE_IMG_DIR) {
+      const broken = await client.evaluate(() => [...document.images].filter((i) => !i.complete || i.naturalWidth === 0).map((i) => i.src));
+      assert.deepEqual(broken, [], 'all landing images load');
+    }
+    await client.click('.hero a[href="app/"]');
+    await client.waitForURL(`${siteBase}app/`);
+    await client.waitForSelector('#view-dashboard:not([hidden])');
+    assert.equal(await client.textContent('#st-address'), 'Not set');
+
+    // ---- an http:// LAN address can't be used from the https site
+    await client.click('#btn-join');
+    await client.fill('#j-server', 'http://192.168.1.20:8080');
+    await client.fill('#j-code', code);
+    await client.fill('#j-password', 'chicken123');
+    await client.click('#join-form button[type=submit]');
+    await client.waitForSelector('#join-error .alert');
+    assert.match(await client.textContent('#join-error'), /secure https address/);
+
+    // ---- typing just the tunnel words works
+    await client.fill('#j-server', TUNNEL_NAME);
+    await client.fill('#j-password', 'chicken123');
+    await client.fill('#j-name', 'School Chromebook');
+    await client.click('#join-form button[type=submit]');
+    await host.waitForSelector('#request-modal:not([hidden])', { timeout: 15000 });
+    assert.equal(await host.textContent('#req-name'), 'School Chromebook');
+    await host.click('#req-deny');
+    await client.waitForSelector('#view-dashboard:not([hidden])');
+    assert.match(await client.textContent('#dash-alerts'), /declined/);
+    assert.equal(await client.textContent('#st-address'), TUNNEL_NAME);
+
+    // ---- the Chromebook link pre-fills the address and room code
+    await client.goto(link);
+    await client.waitForSelector('#join-modal:not([hidden])');
+    assert.equal(await client.inputValue('#j-server'), TUNNEL_NAME);
+    assert.equal(await client.inputValue('#j-code'), code);
+    assert.equal(new URL(client.url()).hash, '', 'room code removed from the address bar');
+    await client.fill('#j-password', 'chicken123');
+    await client.click('#join-form button[type=submit]');
+    await host.waitForSelector('#request-modal:not([hidden])', { timeout: 15000 });
+    await host.click('#req-approve');
+    await client.waitForFunction(() => window.__client.pc?.connectionState === 'connected' &&
+      document.querySelector('#video').videoWidth > 0, null, { timeout: 20000 });
+    assert.equal(await client.evaluate(() => window.__client.server), `wss://${TUNNEL_HOST}/ws`);
+    await client.focus('#video');
+    await client.keyboard.press('w');
+    await waitFor(() => backend.history.includes('K 17 0 0'), { message: 'key from the website client' });
+
+    if (SITE_IMG_DIR) {
+      fs.mkdirSync(SITE_IMG_DIR, { recursive: true });
+      await client.waitForFunction(() => (window.__client.lastStats?.height || 0) >= 720, null, { timeout: 15000 });
+      await client.waitForTimeout(2500);
+      await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); document.querySelector('#click-hint').hidden = true; });
+      await jpg(client, 'stream');
+      // Host panel: from the "REMOTE CONTROL ACTIVE" banner to the bottom of the room card.
+      const banner = await host.locator('#control-banner').boundingBox();
+      const room = await host.locator('#room-card').boundingBox();
+      const top = Math.max(0, banner.y - 18);
+      await host.screenshot({ path: path.join(SITE_IMG_DIR, 'host.jpg'), type: 'jpeg', quality: 80,
+        clip: { x: 0, y: top, width: 1280, height: room.y + room.height + 18 - top } });
+    }
+
+    // ---- reloading the page resumes the session through the remembered address
+    await client.reload();
+    await client.waitForFunction(() => window.__client.pc?.connectionState === 'connected' &&
+      document.querySelector('#video').videoWidth > 0, null, { timeout: 20000 });
+
+    // ---- leave: dashboard remembers the computer
+    await client.evaluate(() => document.querySelector('#hud-disconnect').click());
+    await client.waitForSelector('#view-dashboard:not([hidden])');
+    const recentText = await client.textContent('#recent-list');
+    assert.match(recentText, /Acer Nitro V 15/);
+    assert.match(recentText, new RegExp(TUNNEL_NAME));
+    await client.evaluate(() => { document.querySelector('#dash-alerts').replaceChildren(); });
+    await jpg(client, 'dashboard');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await new Promise((r) => pages.close(r));
+    await app.stop();
+  }
+});

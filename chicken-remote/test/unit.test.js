@@ -199,3 +199,22 @@ test('start-bitrate hint is added to video codecs only', async () => {
   // idempotent
   assert.equal(withStartBitrate(withStartBitrate(sdp, 6000), 6000), withStartBitrate(sdp, 6000));
 });
+
+test('website: every local link, asset and #anchor in docs/ exists', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const docs = path.resolve(__dirname, '..', '..', 'docs');
+  for (const page of ['index.html', 'app/index.html']) {
+    const file = path.join(docs, page);
+    const html = fs.readFileSync(file, 'utf8');
+    for (const [, url] of html.matchAll(/\b(?:href|src)="([^"]+)"/g)) {
+      if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(url)) continue; // external
+      const [rel, frag] = url.split('#');
+      let target = rel ? path.resolve(path.dirname(file), rel) : file;
+      if (rel.endsWith('/') || rel === '.' || (fs.existsSync(target) && fs.statSync(target).isDirectory())) target = path.join(target, 'index.html');
+      assert.ok(target.startsWith(docs + path.sep), `${page}: ${url} points outside the site`);
+      assert.ok(fs.existsSync(target), `${page}: ${url} is missing`);
+      if (frag) assert.ok(fs.readFileSync(target, 'utf8').includes(`id="${frag}"`), `${page}: ${url} has no #${frag} target`);
+    }
+  }
+});

@@ -192,6 +192,26 @@ export function createChannels(pc) {
   return { reliable, motion };
 }
 
+// Turns what the user typed as "computer address" into a signaling URL.
+// Accepts the tunnel words ("seasonal-deck-organisms-sf"), a host name or a
+// full https:// link. Used when the client is hosted on GitHub Pages.
+export function normalizeServer(input, pageProtocol = 'https:') {
+  let s = String(input || '').trim().replace(/\/+$/, '');
+  if (!s) return { error: 'Enter your computer address. It is shown in the host panel on your laptop.' };
+  if (/^[a-z0-9]+(-[a-z0-9]+)+$/i.test(s)) s = `${s}.trycloudflare.com`;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `https://${s}`;
+  let u;
+  try { u = new URL(s); } catch { return { error: 'That computer address does not look right. Copy it from the host panel.' }; }
+  const proto = { 'https:': 'wss:', 'wss:': 'wss:', 'http:': 'ws:', 'ws:': 'ws:' }[u.protocol];
+  if (!proto || !u.hostname) return { error: 'That computer address does not look right. Copy it from the host panel.' };
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if (pageProtocol === 'https:' && proto === 'ws:' && !loopback) {
+    return { error: 'This page can only reach your laptop through its secure https address (start the laptop with start-host-anywhere.bat). On the same Wi-Fi you can instead open the http:// link from the host panel directly.' };
+  }
+  const name = u.hostname.endsWith('.trycloudflare.com') && !u.port ? u.hostname.slice(0, -'.trycloudflare.com'.length) : u.host;
+  return { url: `${proto}//${u.host}/ws`, name };
+}
+
 export function wsUrl(path) {
   return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
 }

@@ -73,6 +73,8 @@ function load() {
     tunnel: (env.TUNNEL || 'off').toLowerCase(),
     cloudflaredPath: env.CLOUDFLARED_PATH || 'cloudflared',
     openBrowser: bool(env.OPEN_BROWSER, process.platform === 'win32'),
+    // Where the Chromebook web app is hosted (GitHub Pages). Shown in the host panel.
+    siteUrl: (env.SITE_URL || 'https://elproramen-blip.github.io/input-buffer/').replace(/\/?$/, '/'),
     // Reconnect grace: an approved device may resume within this many seconds without re-approval.
     resumeGraceSeconds: int(env.RESUME_GRACE_SECONDS, 90),
     approvalTimeoutSeconds: int(env.APPROVAL_TIMEOUT_SECONDS, 60),

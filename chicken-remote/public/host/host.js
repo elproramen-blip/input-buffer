@@ -31,6 +31,7 @@ const state = {
   connectedAt: 0,
 };
 window.__host = state; // exposed for debugging and automated tests
+state.chromebookLink = () => chromebookLink(state.server || {});
 
 // ------------------------------------------------------------------ logging
 function log(text) {
@@ -121,13 +122,7 @@ function renderState(s) {
     $('#room-code').textContent = s.room.code;
     $('#room-host-name').textContent = s.room.hostName;
   }
-  const urls = [];
-  if (s.urls?.tunnel) urls.push(`<div><b>Anywhere:</b> ${s.urls.tunnel}</div>`);
-  for (const u of s.urls?.lan || []) urls.push(`<div><b>Same Wi-Fi:</b> ${u}</div>`);
-  $('#urls').innerHTML = urls.join('') || '<div>No network address found.</div>';
-  $('#tunnel-hint').textContent = s.urls?.tunnel
-    ? 'The "Anywhere" link works from school or any other network.'
-    : 'To connect from a different network, start the server with TUNNEL=cloudflared (see README).';
+  renderConnectInfo(s);
 
   const backend = s.inputBackend;
   setPill('#input-pill', backend === 'windows' ? 'good' : 'warn',
@@ -149,6 +144,51 @@ function renderState(s) {
   }
   document.title = sess ? `🔴 ${s.inputEnabled ? 'REMOTE CONTROL ACTIVE' : 'VIEWING'} · Chicken Remote` : 'Chicken Remote · Host';
 }
+
+// The tunnel's random words are the "computer address" typed on the Chromebook.
+function computerAddress(tunnelUrl) {
+  if (!tunnelUrl) return '';
+  const host = new URL(tunnelUrl).hostname;
+  return host.endsWith('.trycloudflare.com') ? host.slice(0, -'.trycloudflare.com'.length) : host;
+}
+
+function chromebookLink(s) {
+  const address = computerAddress(s.urls?.tunnel);
+  if (!s.urls?.site || !address || !s.room) return '';
+  return `${s.urls.site}app/#server=${encodeURIComponent(address)}&code=${encodeURIComponent(s.room.code)}`;
+}
+
+function renderConnectInfo(s) {
+  const address = computerAddress(s.urls?.tunnel);
+  $('#address-block').hidden = !address || !s.urls?.site;
+  if (address && s.urls?.site) {
+    $('#computer-address').textContent = address;
+    const site = `${s.urls.site}app/`;
+    $('#site-link').href = site;
+    $('#site-link').textContent = site.replace(/^https?:\/\//, '');
+  }
+  const rows = [];
+  const row = (label, value) => {
+    const div = document.createElement('div');
+    const b = document.createElement('b');
+    b.textContent = `${label} `;
+    div.append(b, document.createTextNode(value));
+    rows.push(div);
+  };
+  if (s.urls?.tunnel) row('Direct link:', s.urls.tunnel);
+  for (const u of s.urls?.lan || []) row('Same Wi-Fi:', u);
+  if (!rows.length) row('', 'No network address found.');
+  $('#urls').replaceChildren(...rows);
+  $('#tunnel-hint').textContent = address
+    ? 'Works from school or any other network. The address changes every time you start Chicken Remote.'
+    : 'To connect from school or another network, start Chicken Remote with start-host-anywhere.bat. You will get a computer address to type on the Chromebook website.';
+}
+
+async function copyText(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`); } catch { toast('Copy failed'); }
+}
+$('#copy-address').onclick = () => copyText(computerAddress(state.server?.urls?.tunnel), 'Computer address');
+$('#copy-link').onclick = () => copyText(chromebookLink(state.server || {}), 'Chromebook link');
 
 // ------------------------------------------------------------ room actions
 $('#setup-form').addEventListener('submit', (e) => {
@@ -284,21 +324,48 @@ function stopCapture() {
   $('#capture-info').textContent = 'Not capturing';
 }
 
-// Animated pattern for testing without screen sharing (?testpattern).
+// Test card for checking the stream without sharing the screen (?testpattern):
+// colour bars, a moving block (smoothness), a frame counter and a clock.
 function testPattern() {
+  const W = 1280; const H = 720;
   const canvas = document.createElement('canvas');
-  canvas.width = 1280; canvas.height = 720;
+  canvas.width = W; canvas.height = H;
   const ctx = canvas.getContext('2d');
-  let f = 0;
-  setInterval(() => {
-    f++;
-    ctx.fillStyle = `hsl(${f % 360} 60% 25%)`;
-    ctx.fillRect(0, 0, 1280, 720);
+  const bars = ['#c8c8c8', '#c8c800', '#00c8c8', '#00c800', '#c800c8', '#c80000', '#0000c8'];
+  let frame = 0;
+  const draw = () => {
+    frame++;
+    ctx.fillStyle = '#0a0c12';
+    ctx.fillRect(0, 0, W, H);
+    const bw = W / bars.length;
+    bars.forEach((c, i) => { ctx.fillStyle = c; ctx.fillRect(Math.round(i * bw), 0, Math.ceil(bw), H * 0.58); });
+    const ramp = ctx.createLinearGradient(0, 0, W, 0);
+    ramp.addColorStop(0, '#000'); ramp.addColorStop(1, '#fff');
+    ctx.fillStyle = ramp;
+    ctx.fillRect(0, H * 0.58, W, H * 0.08);
+    // Motion track
+    ctx.fillStyle = '#151925';
+    ctx.fillRect(0, H * 0.66, W, H * 0.34);
+    const x = ((frame * 9) % (W + 160)) - 160;
+    ctx.fillStyle = '#ff8a1f';
+    ctx.fillRect(x, H * 0.70, 160, 90);
     ctx.fillStyle = '#ffc23d';
-    ctx.fillRect((f * 8) % 1280, 300, 120, 120);
-    ctx.font = 'bold 64px sans-serif';
-    ctx.fillText(`Chicken Remote ${f}`, 60, 120);
-  }, 1000 / 60);
+    ctx.fillRect(x + 20, H * 0.70 + 20, 120, 50);
+    // Label
+    ctx.fillStyle = 'rgba(10, 12, 18, 0.86)';
+    ctx.fillRect(W / 2 - 330, H * 0.17, 660, 170);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffc23d';
+    ctx.font = 'bold 44px system-ui, sans-serif';
+    ctx.fillText('CHICKEN REMOTE', W / 2, H * 0.17 + 62);
+    ctx.fillStyle = '#e8ebf4';
+    ctx.font = '26px ui-monospace, monospace';
+    const t = new Date();
+    const clock = `${t.toLocaleTimeString([], { hour12: false })}.${String(t.getMilliseconds()).padStart(3, '0')}`;
+    ctx.fillText(`TEST PATTERN · frame ${frame} · ${clock}`, W / 2, H * 0.17 + 120);
+  };
+  setInterval(draw, 1000 / 60);
+  draw();
   return canvas.captureStream(60);
 }
 

@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#0a0c12">
+  <title>Chicken Remote: play your gaming PC from any Chromebook</title>
+  <meta name="description" content="Stream your Windows gaming laptop to Google Chrome with low-latency WebRTC and control it with your keyboard and mouse. Nothing to install on the Chromebook.">
+  <meta property="og:title" content="Chicken Remote">
+  <meta property="og:description" content="Play your gaming PC from any Chromebook. Low-latency streaming in Google Chrome, nothing to install.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://elproramen-blip.github.io/input-buffer/img/stream.jpg">
+  <link rel="icon" href="app/img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app/css/app.css">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="site-nav">
+  <div class="site inner">
+    <a class="brand-link" href="./"><img src="app/img/logo.svg" alt="" width="34" height="34">Chicken <span>Remote</span></a>
+    <nav aria-label="Main">
+      <a class="hide-sm" href="#how">How it works</a>
+      <a class="hide-sm" href="#features">Features</a>
+      <a href="#setup">Setup</a>
+      <a class="hide-sm" href="#faq">FAQ</a>
+      <a href="https://github.com/elproramen-blip/input-buffer/tree/claude/kind-pascal-5igs3j/chicken-remote">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- ============================== HERO ============================== -->
+  <section class="hero site">
+    <span class="eyebrow"><span class="dot good"></span>Open source · Nothing to install on the Chromebook</span>
+    <h1>Play your gaming PC<br><span>from any Chromebook.</span></h1>
+    <p class="lead">Chicken Remote streams your Windows laptop to Google Chrome over low-latency WebRTC and sends your
+      keyboard and mouse back. Start it on the laptop, open this website on the Chromebook, and play.</p>
+    <div class="cta">
+      <a class="btn lg" href="app/">Open the Chromebook app →</a>
+      <a class="btn ghost lg" href="https://github.com/elproramen-blip/input-buffer/archive/refs/heads/claude/kind-pascal-5igs3j.zip">Download for Windows</a>
+    </div>
+    <p class="fine">Host: Windows 10 / 11 laptop or PC · Client: Google Chrome (ChromeOS, Windows, macOS, Linux)</p>
+    <div class="frame">
+      <div class="bar"><i></i><i></i><i></i><span class="url">elproramen-blip.github.io/input-buffer/app</span></div>
+      <img src="img/stream.jpg" alt="The Chicken Remote client streaming a test pattern, with live statistics and the control bar" width="1366" height="768">
+    </div>
+  </section>
+
+  <!-- ============================ HOW IT WORKS ========================= -->
+  <section class="block site" id="how">
+    <h2>How it works</h2>
+    <p class="sub">The laptop does the heavy lifting: it captures the screen, encodes video on its GPU and types your keys.
+      The Chromebook just shows the video and sends input, all inside Chrome.</p>
+    <div class="steps">
+      <div class="card step">
+        <div class="num">1</div>
+        <h3>Start the host</h3>
+        <p>On your Windows laptop, double-click <code>start-host-anywhere.bat</code>. Choose a password and click <b>Create Room</b>.</p>
+      </div>
+      <div class="card step">
+        <div class="num">2</div>
+        <h3>Open the app on the Chromebook</h3>
+        <p>Click <b>Open the Chromebook app</b> and enter the <b>computer address</b> and <b>room code</b> shown on the laptop, plus your password.</p>
+      </div>
+      <div class="card step">
+        <div class="num">3</div>
+        <h3>Approve and play</h3>
+        <p>Click <b>Approve</b> on the laptop and pick <b>Entire screen</b>. Go fullscreen, click to capture the mouse, and play.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================== FEATURES =========================== -->
+  <section class="block site" id="features">
+    <h2>Built for gaming</h2>
+    <p class="sub">Latency comes first. Every part of the pipeline is tuned to get frames to your screen and your input to the game as fast as possible.</p>
+    <div class="features">
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
+        <h3>Low-latency streaming</h3>
+        <p>Peer-to-peer WebRTC video and audio, zero-delay playout and a separate no-retransmit channel for mouse movement.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></div>
+        <h3>Hardware encoding</h3>
+        <p>Prefers H.264, which the laptop's GPU encodes and Chromebooks decode in hardware. The app shows what's actually in use.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg></div>
+        <h3>Real gaming input</h3>
+        <p>Raw mouse with pointer lock, keyboard sent as scan codes (WASD, Shift, Ctrl, Space, Esc in fullscreen) and adjustable sensitivity.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg></div>
+        <h3>Adaptive quality</h3>
+        <p>540p to 1440p, 30 to 120 fps, 3 to 40 Mbps or automatic. Steps down when the network struggles and back up when it recovers.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/></svg></div>
+        <h3>Works across networks</h3>
+        <p>A free Cloudflare tunnel connects school and home without router setup. Optional TURN relay for strict firewalls.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+        <h3>Private by design</h3>
+        <p>Room code, password <i>and</i> an approval click on the laptop for every device. Repeated wrong guesses get locked out.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></div>
+        <h3>Always visible</h3>
+        <p>A red "REMOTE CONTROL ACTIVE" bar on the laptop while you're connected, plus a <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> kill switch.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg></div>
+        <h3>Auto-reconnect</h3>
+        <p>Short drops resume on their own; if the laptop restarts the app, the Chromebook keeps trying until you approve it again.</p>
+      </div>
+      <div class="card feature">
+        <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V10M18 20V4M6 20v-4"/></svg></div>
+        <h3>Live stats</h3>
+        <p>FPS, ping, bitrate, resolution, packet loss, jitter, decode time and whether you're direct or relayed.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ SCREENSHOTS ========================== -->
+  <section class="block site">
+    <div class="shots">
+      <figure>
+        <div class="frame small"><div class="bar"><i></i><i></i><i></i></div>
+          <a href="img/dashboard.jpg" title="Open full size"><img src="img/dashboard.jpg" alt="Chromebook dashboard with recent connections and connection status" width="1366" height="768"></a></div>
+        <figcaption>On the Chromebook: the dashboard remembers your computer.</figcaption>
+      </figure>
+      <figure>
+        <div class="frame small"><div class="bar"><i></i><i></i><i></i></div>
+          <a href="img/host.jpg" title="Open full size"><img src="img/host.jpg" alt="Host control panel on the laptop showing the room code, computer address and an active session" width="1280" height="680"></a></div>
+        <figcaption>On the laptop: room code, computer address and who's in control.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ================================ SETUP ============================= -->
+  <section class="block site" id="setup">
+    <h2>Setup</h2>
+    <p class="sub">About ten minutes, once. The Chromebook needs nothing but this website.</p>
+    <div class="setup">
+      <div class="card">
+        <h3>One time, on the Windows laptop</h3>
+        <ol>
+          <li>Install <b>Node.js LTS</b> from <a href="https://nodejs.org">nodejs.org</a> (default options).
+            <span class="muted">It runs the small program that types your keys and moves the mouse; a website can't do that on its own.</span></li>
+          <li>Install <b>cloudflared</b> so the Chromebook can reach the laptop from another network. Open PowerShell and run:
+            <pre class="cmd">winget install --id Cloudflare.cloudflared</pre></li>
+          <li><a href="https://github.com/elproramen-blip/input-buffer/archive/refs/heads/claude/kind-pascal-5igs3j.zip">Download Chicken Remote</a>,
+            extract the ZIP and open the <code>chicken-remote</code> folder.</li>
+        </ol>
+      </div>
+      <div class="card">
+        <h3>Every time you play</h3>
+        <ol>
+          <li>Double-click <code>start-host-anywhere.bat</code> and keep its window open.</li>
+          <li>In the host panel that opens, choose a password and click <b>Create Room</b>.</li>
+          <li>On the Chromebook, <a href="app/">open the Chromebook app</a>. Enter the <b>computer address</b> and <b>room code</b> from the host panel, and your password.</li>
+          <li>Click <b>Approve &amp; share screen</b> on the laptop. Choose <b>Entire screen</b> and tick <b>Also share system audio</b>.</li>
+        </ol>
+        <p class="tip">Tip: the host panel's <b>Copy Chromebook link</b> button gives you one link that fills in the address and room code for you.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- =============================== SECURITY ========================== -->
+  <section class="block site" id="security">
+    <h2>Your computer stays yours</h2>
+    <p class="sub">Remote control is powerful, so nobody gets in without three things and your say-so.</p>
+    <ul class="sec-list">
+      <li><b>Code, password and approval.</b> A random room code, your password, and a click on the laptop for every new device.</li>
+      <li><b>Encrypted end to end.</b> Video, audio and input travel over encrypted WebRTC; the website and tunnel use HTTPS.</li>
+      <li><b>Brute-force lockout.</b> Wrong guesses lock out the sender, and the room code changes itself after repeated attempts.</li>
+      <li><b>Control panel stays local.</b> The host panel and the input path only accept connections from the laptop itself.</li>
+      <li><b>Password never stored on the Chromebook.</b> The laptop keeps only a salted hash, in memory.</li>
+      <li><b>Instant kill switch.</b> Disconnect from either side or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd>; held keys are always released.</li>
+    </ul>
+  </section>
+
+  <!-- ================================= FAQ ============================= -->
+  <section class="block site faq" id="faq">
+    <h2>FAQ</h2>
+    <details>
+      <summary>Do I need to install anything on the Chromebook?</summary>
+      <p>No. Everything on the Chromebook runs in Google Chrome. Bookmark the <a href="app/">Chromebook app</a>.</p>
+    </details>
+    <details>
+      <summary>Why does the laptop need Node.js?</summary>
+      <p>Browsers aren't allowed to press keys or move the mouse on the computer they run on. A small program (Node.js plus a
+        script that uses Windows' built-in input API) does that, and also introduces the two devices to each other.</p>
+    </details>
+    <details>
+      <summary>Why does the computer address change?</summary>
+      <p>The free Cloudflare quick tunnel gets a new random address each time you start Chicken Remote. The app remembers the last
+        one; if it can't connect, copy the new address from the host panel. A named Cloudflare tunnel gives you a permanent one.</p>
+    </details>
+    <details>
+      <summary>It's stuck on "Starting stream…"</summary>
+      <p>Some networks block direct peer-to-peer connections. Add a TURN relay (Cloudflare has a free tier) in the laptop's
+        <code>.env</code> file; the <a href="https://github.com/elproramen-blip/input-buffer/blob/claude/kind-pascal-5igs3j/chicken-remote/README.md#turn-relay-for-strict-networks">README</a> explains how.</p>
+    </details>
+    <details>
+      <summary>Does it work with every game?</summary>
+      <p>Most games work. Games running as administrator need Chicken Remote started as administrator too. Games with strict
+        anti-cheat may ignore or flag remote input, so don't use it where that could get your account banned.</p>
+    </details>
+    <details>
+      <summary>How smooth is it?</summary>
+      <p>It aims for 60 fps at 720p or 1080p and lowers quality automatically when the network can't keep up. Chrome's screen
+        capture usually tops out around 60 fps. The live stats overlay shows your real FPS, ping and packet loss.</p>
+    </details>
+    <details>
+      <summary>Can I use it at school?</summary>
+      <p>That's up to your school. School networks may block tunnels or peer-to-peer video, and the school's rules for its devices
+        and Wi-Fi come first. Check before you rely on it.</p>
+    </details>
+  </section>
+
+  <section class="site">
+    <div class="cta-band">
+      <h2>Ready to play?</h2>
+      <p class="sub center">Start Chicken Remote on your laptop, then open the app here.</p>
+      <div class="cta">
+        <a class="btn lg" href="app/">Open the Chromebook app →</a>
+        <a class="btn ghost lg" href="https://github.com/elproramen-blip/input-buffer/blob/claude/kind-pascal-5igs3j/chicken-remote/README.md">Read the full guide</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="site inner">
+    <span>Chicken Remote · for controlling computers you own</span>
+    <span><a href="https://github.com/elproramen-blip/input-buffer/tree/claude/kind-pascal-5igs3j/chicken-remote">Source on GitHub</a></span>
+  </div>
+</footer>
+</body>
+</html>
