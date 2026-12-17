@@ -63,7 +63,8 @@ function load() {
     // Host-only control panel: ALWAYS bound to loopback so nobody else can reach it.
     hostPort: int(env.HOST_PORT, 8081),
     hostName: env.HOST_NAME || os.hostname(),
-    hostPassword: env.HOST_PASSWORD || '',
+    // The account (email, password hash, email settings, trusted devices) is saved here.
+    dataDir: path.resolve(ROOT, env.DATA_DIR || 'data'),
     // Optional HTTPS for the public server (for LAN use without a tunnel).
     tlsCert: env.TLS_CERT || '',
     tlsKey: env.TLS_KEY || '',
@@ -93,6 +94,8 @@ function load() {
     maxFailsPerIp: int(env.MAX_FAILS_PER_IP, 5),
     failWindowMinutes: int(env.FAIL_WINDOW_MINUTES, 15),
     maxFailsPerRoom: int(env.MAX_FAILS_PER_ROOM, 10),
+    maxCodeEmails: int(env.MAX_CODE_EMAILS, 6), // per 15 minutes
+    maxWrongCodes: int(env.MAX_WRONG_CODES, 10), // per hour, all devices together
   };
 }
 

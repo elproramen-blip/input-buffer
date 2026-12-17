@@ -3,22 +3,26 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Chicken Remote · Host</title>
   <link rel="icon" href="/img/logo.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/css/app.css">
   <script type="module" src="/host/host.js"></script>
 </head>
-<body>
+<body class="host">
+<div class="bg-fx" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <img src="/img/logo.svg" alt="" width="42" height="42">
+      <img src="/img/logo.svg" alt="" width="44" height="44">
       <div>
         <h1>Chicken <span>Remote</span></h1>
-        <small>Host control panel · this computer</small>
+        <small>Host control panel · this laptop</small>
       </div>
     </div>
     <div class="row">
+      <span class="pill" id="account-pill" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg><span id="account-pill-text"></span></span>
       <span class="pill" id="input-pill"><span class="dot"></span><span>Input: …</span></span>
       <span class="pill" id="server-pill"><span class="dot pulse warn"></span><span>Connecting…</span></span>
     </div>
@@ -36,98 +40,220 @@
 
   <div id="alerts"></div>
 
-  <div class="grid cols-2">
-    <!-- Room -->
-    <section class="card" id="room-card">
-      <h3>Room</h3>
-      <form id="setup-form" hidden autocomplete="off">
-        <h2>Create a private room</h2>
-        <p>Your Chromebook needs the room code <em>and</em> this password, and you still approve every connection here.</p>
-        <label class="field"><span>Computer name</span><input type="text" id="host-name" maxlength="40"></label>
-        <label class="field"><span>Access password (min. 6 characters)</span><input type="password" id="password" minlength="6" maxlength="128" autocomplete="new-password"></label>
-        <label class="field"><span>Confirm password</span><input type="password" id="password2" maxlength="128" autocomplete="new-password"></label>
-        <p id="preset-note" class="alert info" hidden>A password is set in <code>.env</code> (HOST_PASSWORD). Leave these empty to use it.</p>
-        <button class="btn block" type="submit">Create Room</button>
-      </form>
+  <!-- Waiting for the local server -->
+  <section id="view-loading" class="center-screen">
+    <div><div class="spinner"></div><p class="muted">Connecting to Chicken Remote on this laptop…</p></div>
+  </section>
 
-      <div id="room-view" hidden>
-        <h2 id="room-host-name"></h2>
-        <p>Enter this code on your Chromebook:</p>
-        <div class="room-code" id="room-code">----·----</div>
-        <div class="row">
-          <button class="btn small" id="copy-code">Copy code</button>
-          <button class="btn ghost small" id="new-code">New code</button>
-          <button class="btn ghost small" id="change-password">Change password</button>
-          <button class="btn ghost small" id="close-room">Close room</button>
-        </div>
-        <hr style="border:0;border-top:1px solid var(--line);margin:18px 0">
-        <h3>Connect from the Chromebook</h3>
-        <div class="address-block" id="address-block" hidden>
-          <p>On the Chromebook open <a id="site-link" target="_blank" rel="noopener"></a> and enter:</p>
-          <div class="kv"><span>Computer address</span></div>
-          <div class="computer-address" id="computer-address"></div>
-          <div class="row">
-            <button class="btn small" id="copy-address">Copy address</button>
-            <button class="btn ghost small" id="copy-link">Copy Chromebook link</button>
-          </div>
-        </div>
-        <div class="urls" id="urls"></div>
-        <p id="tunnel-hint" style="margin-top:10px;font-size:13px"></p>
+  <!-- First run: create the account, then verify the email -->
+  <section id="view-setup" class="onboard" hidden>
+    <div class="steps-bar" id="setup-steps">
+      <div class="st" data-step="1"><i></i><span>1 · Your account</span></div>
+      <div class="st" data-step="2"><i></i><span>2 · Verify email</span></div>
+      <div class="st" data-step="3"><i></i><span>3 · Ready to play</span></div>
+    </div>
+
+    <form class="card spot reveal" id="setup-form" autocomplete="off" novalidate hidden>
+      <h2>Create your account</h2>
+      <p>Your Chromebook will sign in with this email and password, then type a code that we email to you. Every connection still needs your OK on this laptop. The account is saved only on this laptop.</p>
+      <label class="field"><span>Computer name</span><input type="text" id="host-name" maxlength="40" placeholder="My gaming laptop"></label>
+      <label class="field"><span>Your email</span><input type="email" id="acct-email" maxlength="254" placeholder="you@gmail.com" autocomplete="email" spellcheck="false"></label>
+      <div class="two">
+        <label class="field"><span>Password <small class="min-pw"></small></span><input type="password" id="acct-password" maxlength="128" autocomplete="new-password"></label>
+        <label class="field"><span>Confirm password</span><input type="password" id="acct-password2" maxlength="128" autocomplete="new-password"></label>
       </div>
-    </section>
+      <div id="setup-mail"></div>
+      <div class="alert error form-error" id="setup-error" role="alert"></div>
+      <button class="btn block" type="submit" id="setup-submit">Create account &amp; email me a code</button>
+    </form>
 
-    <!-- Capture -->
-    <section class="card">
-      <h3>Screen capture</h3>
-      <video id="preview" class="preview" muted playsinline autoplay></video>
-      <div class="row" style="margin:12px 0">
-        <button class="btn" id="start-capture">Start screen capture</button>
-        <button class="btn ghost" id="stop-capture" hidden>Stop</button>
+    <form class="card spot reveal" id="verify-form" autocomplete="off" novalidate hidden>
+      <div class="mail-art"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg></div>
+      <div class="center">
+        <h2 id="verify-title">Check your email</h2>
+        <p id="verify-text">We sent a 6-digit code to <b id="verify-email"></b>.</p>
+      </div>
+      <div id="verify-code"></div>
+      <p class="center muted small" id="verify-expires"></p>
+      <div id="reset-fields" hidden>
+        <div class="two">
+          <label class="field"><span>New password</span><input type="password" id="reset-password" maxlength="128" autocomplete="new-password"></label>
+          <label class="field"><span>Confirm new password</span><input type="password" id="reset-password2" maxlength="128" autocomplete="new-password"></label>
+        </div>
+      </div>
+      <div class="alert error form-error" id="verify-error" role="alert"></div>
+      <button class="btn block" type="submit" id="verify-submit">Verify</button>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="btn link" id="verify-resend">Send a new code</button>
         <span class="spacer"></span>
-        <span class="pill" id="capture-info">Not capturing</span>
+        <button type="button" class="btn link" id="verify-cancel">Use a different email</button>
       </div>
-      <p style="font-size:13px">Choose <b>Entire screen</b> and tick <b>Also share system audio</b> to hear the game on the Chromebook. Capture also starts automatically when you approve a device.</p>
-      <div class="kv"><span>Hardware H.264 encoder (WebCodecs probe)</span><b id="hw-enc">…</b></div>
-      <div class="kv"><span>Encoder in use</span><b id="enc-impl">-</b></div>
-    </section>
-  </div>
+    </form>
 
-  <div class="grid cols-3" style="margin-top:18px">
-    <section class="card">
-      <h3>Live stream</h3>
-      <div class="kv"><span>Device</span><b id="s-device">-</b></div>
-      <div class="kv"><span>Sending</span><b id="s-res">-</b></div>
-      <div class="kv"><span>Frame rate</span><b id="s-fps">-</b></div>
-      <div class="kv"><span>Bitrate</span><b id="s-bitrate">-</b></div>
-      <div class="kv"><span>Round trip</span><b id="s-rtt">-</b></div>
-      <div class="kv"><span>Route</span><b id="s-route">-</b></div>
-      <div class="kv"><span>Limited by</span><b id="s-limit">-</b></div>
-      <div class="kv"><span>Quality tier</span><b id="s-tier">-</b></div>
-    </section>
-    <section class="card">
-      <h3>Security</h3>
-      <label class="check"><input type="checkbox" id="allow-input" checked> Allow keyboard &amp; mouse control</label>
-      <label class="check"><input type="checkbox" id="allow-resume" checked> Let an approved device reconnect after a short drop <span id="grace" class="meta"></span></label>
-      <label class="check"><input type="checkbox" id="force-relay"> Force TURN relay (troubleshooting)</label>
-      <p style="font-size:13px;margin-top:10px">Emergency stop: press <b>Ctrl + Alt + Shift + X</b> on this computer's keyboard, or close this tab. A red bar is shown on screen whenever someone has control.</p>
-      <div class="kv"><span>TURN relay configured</span><b id="turn-state">-</b></div>
-    </section>
-    <section class="card">
-      <h3>Activity</h3>
-      <div class="log" id="log"></div>
-    </section>
-  </div>
+    <div class="card reveal center" id="setup-done" hidden>
+      <svg class="success-tick" viewBox="0 0 84 84" aria-hidden="true"><circle cx="42" cy="42" r="36"/><path d="M27 43l10 10 20-22"/></svg>
+      <h2 id="done-title">You're all set</h2>
+      <p id="done-text">Your email is verified. Opening your room…</p>
+    </div>
+  </section>
+
+  <!-- Dashboard -->
+  <section id="view-main" hidden>
+    <div class="grid cols-2">
+      <section class="card spot reveal" id="room-card" style="--i:0">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3"/></svg>Your private room</h3>
+        <div id="room-view" hidden>
+          <h2 id="room-host-name"></h2>
+          <p>On your Chromebook, sign in with your email, password and this room code:</p>
+          <div class="room-code" id="room-code" aria-label="Room code"></div>
+          <div class="row">
+            <button class="btn small" id="copy-code">Copy code</button>
+            <button class="btn ghost small" id="new-code">New code</button>
+            <button class="btn ghost small" id="close-room">Close room</button>
+          </div>
+          <hr class="sep">
+          <div class="address-block" id="address-block" hidden>
+            <p>Open <a id="site-link" target="_blank" rel="noopener"></a> on the Chromebook and type this computer address:</p>
+            <div class="computer-address" id="computer-address"></div>
+            <div class="row">
+              <button class="btn small" id="copy-address">Copy address</button>
+              <button class="btn ghost small" id="copy-link">Copy Chromebook link</button>
+            </div>
+          </div>
+          <div class="urls" id="urls"></div>
+          <p id="tunnel-hint" class="small" style="margin-top:10px"></p>
+        </div>
+        <div id="room-closed" hidden>
+          <h2>Room closed</h2>
+          <p>Nobody can sign in while the room is closed.</p>
+          <button class="btn" id="open-room">Open room</button>
+        </div>
+      </section>
+
+      <section class="card spot reveal" style="--i:1">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Screen capture</h3>
+        <video id="preview" class="preview" muted playsinline autoplay></video>
+        <div class="row" style="margin:14px 0">
+          <button class="btn" id="start-capture">Start screen capture</button>
+          <button class="btn ghost" id="stop-capture" hidden>Stop</button>
+          <span class="spacer"></span>
+          <span class="pill" id="capture-info">Not capturing</span>
+        </div>
+        <p class="small">Choose <b>Entire screen</b> and tick <b>Also share system audio</b> to hear the game on the Chromebook. Capture also starts when you approve a device.</p>
+        <div class="kv"><span>Hardware H.264 encoder (WebCodecs probe)</span><b id="hw-enc">…</b></div>
+        <div class="kv"><span>Encoder in use</span><b id="enc-impl">-</b></div>
+      </section>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:18px">
+      <section class="card spot reveal" id="account-card" style="--i:2">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/></svg>Account</h3>
+        <div class="kv"><span>Signed in as</span><b id="acct-shown-email"></b></div>
+        <div class="kv"><span>Codes are sent with</span><b id="acct-mail-desc"></b></div>
+        <div class="kv"><span>Computer name</span><b id="acct-shown-name"></b></div>
+        <h4 class="sub">Trusted Chromebooks <small>skip the email code for 30 days</small></h4>
+        <div id="device-list"></div>
+        <p class="empty" id="devices-empty">No trusted devices. Tick "Remember this Chromebook" when signing in to add one.</p>
+        <div class="row" style="margin-top:14px">
+          <button class="btn ghost small" id="btn-change-password">Change password</button>
+          <button class="btn ghost small" id="btn-mail-settings">Email settings</button>
+          <button class="btn ghost small" id="btn-rename">Rename</button>
+          <button class="btn ghost small" id="devices-clear" hidden>Sign out all devices</button>
+          <span class="spacer"></span>
+          <button class="btn link danger-link" id="btn-delete-account">Delete account</button>
+        </div>
+      </section>
+
+      <section class="card spot reveal" style="--i:3">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>Protection</h3>
+        <ol class="shield-steps">
+          <li><b>Room code</b> + <b>email &amp; password</b></li>
+          <li><b>6-digit code</b> emailed to you (trusted devices skip this)</li>
+          <li><b>Your click</b> here approves every connection</li>
+        </ol>
+        <label class="check"><input type="checkbox" id="allow-input" checked> Allow keyboard &amp; mouse control</label>
+        <label class="check"><input type="checkbox" id="allow-resume" checked> <span>Let an approved device reconnect after a short drop <span id="grace" class="muted"></span></span></label>
+        <label class="check"><input type="checkbox" id="force-relay"> Force TURN relay (troubleshooting)</label>
+        <p class="small">Emergency stop: press <b>Ctrl + Alt + Shift + X</b> on this laptop, or close this tab. A red bar is shown on screen whenever someone has control.</p>
+        <div class="kv"><span>TURN relay configured</span><b id="turn-state">-</b></div>
+      </section>
+    </div>
+
+    <div class="grid cols-2" style="margin-top:18px">
+      <section class="card spot reveal" style="--i:4">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Live stream</h3>
+        <div class="kv"><span>Device</span><b id="s-device">-</b></div>
+        <div class="kv"><span>Sending</span><b id="s-res">-</b></div>
+        <div class="kv"><span>Frame rate</span><b id="s-fps">-</b></div>
+        <div class="kv"><span>Bitrate</span><b id="s-bitrate">-</b></div>
+        <div class="kv"><span>Round trip</span><b id="s-rtt">-</b></div>
+        <div class="kv"><span>Route</span><b id="s-route">-</b></div>
+        <div class="kv"><span>Limited by</span><b id="s-limit">-</b></div>
+        <div class="kv"><span>Quality tier</span><b id="s-tier">-</b></div>
+      </section>
+      <section class="card spot reveal" style="--i:5">
+        <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Activity</h3>
+        <ul class="activity" id="activity"></ul>
+      </section>
+    </div>
+  </section>
 
   <footer class="note">Keep this tab open while hosting. Closing it disconnects everyone.</footer>
 </div>
 
-<!-- Join request modal -->
+<!-- Mail settings fields, used by the account form and the email settings dialog -->
+<template id="tpl-mail">
+  <div class="gmail-box" data-part="gmail">
+    <h4><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#ea4335" d="M3 6.5 12 13l9-6.5V18a1.5 1.5 0 0 1-1.5 1.5H18v-9l-6 4.3-6-4.3v9H4.5A1.5 1.5 0 0 1 3 18z"/><path fill="#fbbc04" d="M18 10.5v9h1.5A1.5 1.5 0 0 0 21 18V6.5z"/><path fill="#34a853" d="M3 6.5V18a1.5 1.5 0 0 0 1.5 1.5H6v-9z"/><path fill="#c5221f" d="M3 6.5 12 13l9-6.5V6a1.5 1.5 0 0 0-2.4-1.2L12 9.7 5.4 4.8A1.5 1.5 0 0 0 3 6z"/></svg>Send the codes with Gmail</h4>
+    <p>Gmail needs an <b>app password</b> for this, not your normal Gmail password.</p>
+    <ol>
+      <li>Turn on <a href="https://myaccount.google.com/signinoptions/two-step-verification" target="_blank" rel="noopener">2-Step Verification</a> for your Google account.</li>
+      <li>Open <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a>, type <b>Chicken Remote</b> and press <b>Create</b>.</li>
+      <li>Paste the 16 letters it shows below.</li>
+    </ol>
+    <label class="field"><span>Gmail address that sends the codes</span><input type="email" data-f="user" maxlength="254" spellcheck="false" autocomplete="off" placeholder="Same as your email"></label>
+    <label class="field"><span>Gmail app password</span><input type="password" data-f="pass" maxlength="200" spellcheck="false" autocomplete="new-password" placeholder="abcd efgh ijkl mnop"></label>
+  </div>
+  <details class="more">
+    <summary>Use a different email service (SMTP)</summary>
+    <div>
+      <label class="check"><input type="checkbox" data-f="custom"> Send codes through my own SMTP server instead of Gmail</label>
+      <div data-part="smtp" hidden>
+        <div class="two">
+          <label class="field"><span>SMTP server</span><input type="text" data-f="host" maxlength="253" spellcheck="false" placeholder="smtp.example.com"></label>
+          <label class="field"><span>Port</span><input type="number" data-f="port" min="1" max="65535" value="465"></label>
+        </div>
+        <label class="field"><span>Encryption</span>
+          <select data-f="security">
+            <option value="tls">TLS (usually port 465)</option>
+            <option value="starttls">STARTTLS (usually port 587)</option>
+            <option value="none">None (only for a server on this laptop)</option>
+          </select>
+        </label>
+        <div class="two">
+          <label class="field"><span>Username</span><input type="text" data-f="suser" maxlength="254" spellcheck="false" autocomplete="off"></label>
+          <label class="field"><span>Password</span><input type="password" data-f="spass" maxlength="200" autocomplete="new-password"></label>
+        </div>
+        <label class="field"><span>Send from address</span><input type="email" data-f="from" maxlength="254" spellcheck="false" placeholder="you@example.com"></label>
+      </div>
+    </div>
+  </details>
+</template>
+
+<!-- Join request -->
 <div class="modal-backdrop" id="request-modal" hidden>
   <div class="card modal" role="dialog" aria-modal="true" aria-labelledby="req-title">
-    <h2 id="req-title">Connection request</h2>
-    <p><b id="req-name"></b> from <span class="mono" id="req-ip"></span> knows your room code and password and wants to <b>control this computer</b>.</p>
+    <div class="req-head">
+      <div class="req-avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg></div>
+      <div>
+        <h2 id="req-title">Connection request</h2>
+        <span class="badge good" id="req-verified"></span>
+      </div>
+    </div>
+    <p><b id="req-name"></b> from <span class="mono" id="req-ip"></span> <span id="req-how"></span> and wants to <b>control this laptop</b>.</p>
     <p id="req-replace" class="alert warn" hidden>Approving will disconnect the device that's connected now.</p>
-    <p style="font-size:13px">Auto-declines in <b id="req-countdown">60</b> s.</p>
+    <p class="small">Not you? Press Deny. Auto-declines in <b id="req-countdown">60</b> s.</p>
+    <div class="req-timer"><i id="req-bar"></i></div>
     <div class="actions">
       <button class="btn ghost" id="req-deny">Deny</button>
       <button class="btn" id="req-approve">Approve &amp; share screen</button>
@@ -135,15 +261,66 @@
   </div>
 </div>
 
-<!-- Change password modal -->
+<!-- Change password -->
 <div class="modal-backdrop" id="password-modal" hidden>
-  <form class="card modal" id="password-form" autocomplete="off">
+  <form class="card modal" id="password-form" autocomplete="off" novalidate>
     <h2>Change password</h2>
-    <label class="field"><span>New password</span><input type="password" id="np1" minlength="6" maxlength="128" autocomplete="new-password"></label>
-    <label class="field"><span>Confirm</span><input type="password" id="np2" maxlength="128" autocomplete="new-password"></label>
+    <p>Trusted Chromebooks will need an email code again after this.</p>
+    <label class="field"><span>Current password</span><input type="password" id="cp-current" maxlength="128" autocomplete="current-password"></label>
+    <div class="two">
+      <label class="field"><span>New password</span><input type="password" id="cp-new" maxlength="128" autocomplete="new-password"></label>
+      <label class="field"><span>Confirm</span><input type="password" id="cp-new2" maxlength="128" autocomplete="new-password"></label>
+    </div>
+    <div class="alert error form-error" id="cp-error" role="alert"></div>
+    <div class="actions spread">
+      <button type="button" class="btn link" id="cp-forgot">Forgot your password?</button>
+      <div class="row">
+        <button type="button" class="btn ghost" data-close>Cancel</button>
+        <button type="submit" class="btn" id="cp-submit">Save</button>
+      </div>
+    </div>
+  </form>
+</div>
+
+<!-- Email settings -->
+<div class="modal-backdrop" id="mail-modal" hidden>
+  <form class="card modal wide" id="mail-form" autocomplete="off" novalidate>
+    <h2>Email settings</h2>
+    <p>We send a test email before saving, so you know the codes will arrive.</p>
+    <div id="mail-fields"></div>
+    <label class="field"><span>Your Chicken Remote password</span><input type="password" id="mail-current" maxlength="128" autocomplete="current-password"></label>
+    <div class="alert error form-error" id="mail-error" role="alert"></div>
     <div class="actions">
-      <button type="button" class="btn ghost" id="np-cancel">Cancel</button>
-      <button type="submit" class="btn">Save</button>
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn" id="mail-submit">Send test email &amp; save</button>
+    </div>
+  </form>
+</div>
+
+<!-- Rename -->
+<div class="modal-backdrop" id="rename-modal" hidden>
+  <form class="card modal" id="rename-form" autocomplete="off" novalidate>
+    <h2>Rename this laptop</h2>
+    <p>Shown on the Chromebook while it waits for your approval.</p>
+    <label class="field"><span>Computer name</span><input type="text" id="rename-input" maxlength="40"></label>
+    <div class="alert error form-error" id="rename-error" role="alert"></div>
+    <div class="actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn" id="rename-submit">Save</button>
+    </div>
+  </form>
+</div>
+
+<!-- Delete account -->
+<div class="modal-backdrop" id="delete-modal" hidden>
+  <form class="card modal" id="delete-form" autocomplete="off" novalidate>
+    <h2>Delete account?</h2>
+    <p>This closes your room, signs out every device and removes the account from this laptop. You can create a new one afterwards.</p>
+    <label class="field"><span>Password</span><input type="password" id="delete-password" maxlength="128" autocomplete="current-password"></label>
+    <div class="alert error form-error" id="delete-error" role="alert"></div>
+    <div class="actions">
+      <button type="button" class="btn ghost" data-close>Cancel</button>
+      <button type="submit" class="btn danger" id="delete-submit">Delete account</button>
     </div>
   </form>
 </div>

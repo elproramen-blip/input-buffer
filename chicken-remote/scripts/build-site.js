@@ -16,8 +16,11 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const OUT = path.resolve(ROOT, '..', 'docs');
 const MARKER = '.chicken-remote-site';
-const CLIENT_FILES = ['css/app.css', 'img/logo.svg', 'js/client.js', 'js/common.js', 'js/input.js', 'js/stats.js'];
-const APP_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+const CLIENT_FILES = [
+  'css/app.css', 'img/logo.svg', 'js/client.js', 'js/common.js', 'js/input.js', 'js/stats.js',
+  'fonts/inter.woff2', 'fonts/space-grotesk.woff2', 'fonts/jetbrains-mono.woff2', 'fonts/OFL.txt',
+];
+const APP_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; " +
   "media-src 'self' blob:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'; object-src 'none'";
 
 function copyFile(src, dst) {

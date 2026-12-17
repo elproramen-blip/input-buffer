@@ -1,19 +1,19 @@
 // Chromebook / browser client.
 import {
   $, toast, fmtBitrate, timeAgo, RESOLUTIONS, FPS_OPTIONS, BITRATE_OPTIONS, DEFAULT_QUALITY,
-  preferCodecs, probeHardware, createChannels, wsUrl, normalizeServer,
+  preferCodecs, probeHardware, createChannels, wsUrl, normalizeServer, codeBoxes, spotlight, busy, countdown,
 } from './common.js';
 import { InputCapture } from './input.js';
 import { StatsMonitor, rateQuality } from './stats.js';
 
-const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName', server: 'cr.server' };
+const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName', server: 'cr.server', email: 'cr.email', trust: 'cr.trust' };
 const SS = { session: 'cr.session' };
 // "site" = this page is hosted on GitHub Pages and talks to the laptop by its
 // computer address; otherwise it is served by the laptop itself (same origin).
 const SITE_MODE = document.querySelector('meta[name="cr-mode"]')?.content === 'site';
 
 const prefs = Object.assign({
-  quality: { ...DEFAULT_QUALITY }, mode: 'game', sensitivity: 1, rawMouse: true, volume: 1, showStats: true,
+  quality: { ...DEFAULT_QUALITY }, mode: 'game', sensitivity: 1, rawMouse: true, volume: 1, showStats: true, rememberDevice: false,
 }, safeJson(localStorage.getItem(LS.prefs)) || {});
 prefs.quality = { ...DEFAULT_QUALITY, ...prefs.quality };
 
@@ -25,7 +25,9 @@ const app = {
   server: null,         // site mode: wss://…/ws of the laptop
   serverName: '',       // site mode: what the user typed, e.g. the tunnel words
   pendingJoin: false,   // site mode: send the join as soon as the socket opens
-  creds: null,          // { code, password, name } kept in memory only
+  creds: null,          // { code, email, password, name, deviceToken } kept in memory only
+  codeClock: null,      // { resendAt, expiresAt } of the emailed sign-in code
+  codeBusy: { verify: null, resend: null },
   session: safeJson(sessionStorage.getItem(SS.session)), // { code, sessionId, resumeToken, hostName, server, serverName }
   iceServers: [],
   view: 'dashboard',
@@ -41,6 +43,7 @@ const app = {
   lastStats: null,
   recoveryTimer: null,
   rejoinTimer: null,
+  viewTimer: null,
   inputEnabled: true,
   hudTimer: null,
 };
@@ -51,18 +54,31 @@ function savePrefs() { localStorage.setItem(LS.prefs, JSON.stringify(prefs)); }
 
 // ================================================================== views
 function show(view) {
+  clearTimeout(app.viewTimer); // a pending view change belongs to the old view
   app.view = view;
   $('#view-dashboard').hidden = view !== 'dashboard';
   $('#view-connecting').hidden = view !== 'connecting';
+  $('#view-code').hidden = view !== 'code';
   $('#view-stream').hidden = view !== 'stream';
   document.body.classList.toggle('streaming', view === 'stream');
   input.setActive(view === 'stream');
   if (view !== 'stream') { $('#reconnect').hidden = true; $('#panel').hidden = true; }
 }
-function connecting(title, sub = '') {
+function connecting(title, sub = '', steps = null) {
   show('connecting');
   $('#connecting-title').textContent = title;
   $('#connecting-sub').textContent = sub;
+  const ul = $('#connecting-steps');
+  ul.hidden = !steps;
+  if (steps) {
+    ul.replaceChildren(...steps.map(([status, text], i) => {
+      const li = document.createElement('li');
+      li.className = status;
+      li.style.animationDelay = `${i * 140}ms`;
+      li.textContent = text;
+      return li;
+    }));
+  }
 }
 function dashAlert(text, kind = 'error') {
   const div = document.createElement('div');
@@ -116,6 +132,13 @@ function openWs() {
     $('#st-host').textContent = '-';
     if (app.view === 'stream' && !peerConnected()) reconnectOverlay('Connection lost', 'Reconnecting to the host…');
     else if (app.view === 'stream') toast('Signaling reconnecting… (stream still running)');
+    if (app.view === 'code') {
+      // The emailed code belongs to this connection; start over.
+      releaseCodeBusy();
+      app.creds = null;
+      show('dashboard');
+      dashAlert('Lost the connection to your computer. Sign in again.');
+    }
     if (app.view === 'connecting' && !app.session && !app.rejoinTimer) {
       app.pendingJoin = false;
       app.creds = null;
@@ -161,16 +184,34 @@ function onServer(msg) {
   switch (msg.type) {
     case 'hello':
       setStatus(msg.hostOnline ? 'good' : 'warn', msg.hostOnline ? 'Host online' : 'Host offline');
-      $('#st-host').textContent = msg.hostOnline ? (msg.hasRoom ? 'Online, room open' : 'Online, no room yet') : 'Offline';
+      $('#st-host').textContent = !msg.hostOnline ? 'Offline'
+        : msg.accountReady === false ? 'Online, account not set up yet' : msg.hasRoom ? 'Online, room open' : 'Online, no room yet';
       return;
     case 'auth-failed':
+      stopRejoin();
+      releaseCodeBusy();
       app.creds = null;
+      app.codeClock = null;
       show('dashboard');
       openJoin(null, msg.message, app.serverName);
       return;
-    case 'waiting-approval':
-      connecting(`Waiting for ${msg.hostName} to approve…`, 'Click "Approve" on the host computer.');
+    case 'code-sending':
+      return showCodeStep(msg, true);
+    case 'code-required':
+      return showCodeStep(msg, false);
+    case 'code-invalid':
+      releaseCodeBusy('verify');
+      codeUi.error();
+      $('#code-error').textContent = msg.message;
       return;
+    case 'code-wait':
+      releaseCodeBusy('resend');
+      if (app.codeClock) app.codeClock.resendAt = Date.now() + msg.resendIn * 1000;
+      $('#code-error').textContent = `Wait ${msg.resendIn} s before asking for another code.`;
+      return;
+    case 'waiting-approval':
+      releaseCodeBusy();
+      return waitingApproval(msg);
     case 'host-offline':
       if (app.creds && app.rejoinTimer) return; // keep retrying quietly
       show('dashboard');
@@ -207,6 +248,11 @@ function onServer(msg) {
 
 function onApproved(msg) {
   stopRejoin();
+  if (msg.deviceToken && app.creds?.email) {
+    saveTrust(app.creds.email, msg.deviceToken, msg.deviceDays || 30);
+    app.creds.deviceToken = msg.deviceToken;
+    toast(`This Chromebook is remembered for ${msg.deviceDays || 30} days.`);
+  }
   const code = app.session?.code || app.creds?.code;
   app.session = {
     code, sessionId: msg.sessionId, resumeToken: msg.resumeToken, hostName: msg.hostName,
@@ -265,6 +311,113 @@ function startRejoin(title, sub) {
   app.rejoinTimer = setInterval(attempt, 6000);
 }
 function stopRejoin() { clearInterval(app.rejoinTimer); app.rejoinTimer = null; }
+
+// ======================================================== email code step
+const codeUi = codeBoxes($('#code-boxes'), { onComplete: () => submitCode() });
+$('#code-remember').checked = Boolean(prefs.rememberDevice);
+
+function showCodeStep(msg, sending) {
+  stopRejoin();
+  // We sent a trusted-device token but the laptop asked for a code: the token is no longer valid.
+  if (app.creds?.deviceToken) {
+    forgetTrust(app.creds.email);
+    app.creds.deviceToken = undefined;
+  }
+  if (app.view !== 'code') {
+    codeUi.clear();
+    $('#code-error').textContent = '';
+  }
+  show('code');
+  $('#code-email').textContent = msg.emailHint;
+  $('#code-sending').hidden = !sending;
+  codeUi.disable(sending);
+  if (sending) return;
+  releaseCodeBusy('resend');
+  app.codeClock = { resendAt: Date.now() + msg.resendIn * 1000, expiresAt: Date.now() + msg.expiresIn * 1000 };
+  tickCode();
+  codeUi.focus();
+}
+
+function tickCode() {
+  const c = app.codeClock;
+  if (!c || app.view !== 'code') return;
+  const wait = Math.ceil((c.resendAt - Date.now()) / 1000);
+  const btn = $('#code-resend');
+  if (!app.codeBusy.resend) {
+    btn.disabled = wait > 0;
+    btn.textContent = wait > 0 ? `Send a new code in ${wait}s` : 'Send a new code';
+  }
+  const left = (c.expiresAt - Date.now()) / 1000;
+  $('#code-expires').textContent = left > 0 ? `The code expires in ${countdown(left)}.` : 'The code expired. Press Cancel and sign in again.';
+}
+setInterval(tickCode, 500);
+
+function releaseCodeBusy(which) {
+  for (const k of which ? [which] : ['verify', 'resend']) {
+    app.codeBusy[k]?.();
+    app.codeBusy[k] = null;
+  }
+}
+
+function submitCode() {
+  if (app.codeBusy.verify || !$('#code-sending').hidden) return;
+  const code = codeUi.value();
+  if (code.length !== 6) { $('#code-error').textContent = 'Enter all 6 digits from the email.'; return; }
+  $('#code-error').textContent = '';
+  prefs.rememberDevice = $('#code-remember').checked;
+  savePrefs();
+  app.codeBusy.verify = busy($('#code-submit'));
+  if (!send({ type: 'verify-code', code, remember: prefs.rememberDevice })) {
+    releaseCodeBusy('verify');
+    $('#code-error').textContent = 'Not connected to your computer right now. Try again in a moment.';
+  }
+}
+$('#code-form').addEventListener('submit', (e) => { e.preventDefault(); submitCode(); });
+$('#code-resend').onclick = () => {
+  codeUi.clear();
+  $('#code-error').textContent = '';
+  app.codeBusy.resend = busy($('#code-resend'));
+  if (!send({ type: 'resend-code' })) releaseCodeBusy('resend');
+};
+$('#code-cancel').onclick = () => {
+  send({ type: 'cancel' });
+  releaseCodeBusy();
+  app.creds = null;
+  app.codeClock = null;
+  show('dashboard');
+};
+
+function waitingApproval(msg) {
+  const trusted = msg.verifiedBy === 'trusted-device';
+  const go = () => connecting(`Waiting for ${msg.hostName} to approve…`, 'Click "Approve" on the laptop to start playing.', [
+    ['done', 'Room code, email and password'],
+    ['done', trusted ? 'Trusted Chromebook: no email code needed' : 'Email code verified'],
+    ['wait', `Approval on ${msg.hostName}`],
+  ]);
+  if (app.view !== 'code') return go();
+  codeUi.ok();
+  // Let the green boxes show for a moment. Any other view change cancels this.
+  app.viewTimer = setTimeout(go, 500);
+}
+
+// Trusted-device tokens ("Remember this Chromebook"), stored per account email.
+const trustKey = (email) => String(email || '').trim().toLowerCase();
+function loadTrust() { return safeJson(localStorage.getItem(LS.trust)) || {}; }
+function deviceTokenFor(email) {
+  const t = loadTrust()[trustKey(email)];
+  return t && t.expiresAt > Date.now() ? t.token : undefined;
+}
+function saveTrust(email, token, days) {
+  const all = loadTrust();
+  for (const [k, v] of Object.entries(all)) if (!v || v.expiresAt <= Date.now()) delete all[k];
+  all[trustKey(email)] = { token, expiresAt: Date.now() + days * 86400000 };
+  localStorage.setItem(LS.trust, JSON.stringify(all));
+}
+function forgetTrust(email) {
+  const all = loadTrust();
+  delete all[trustKey(email)];
+  localStorage.setItem(LS.trust, JSON.stringify(all));
+}
 
 // ================================================================= WebRTC
 function signal(data) { send({ type: 'signal', data }); }
@@ -585,21 +738,26 @@ function renderRecent() {
   }));
 }
 
+function joinError(text) {
+  const box = $('#join-error');
+  box.replaceChildren();
+  if (!text) return;
+  const div = document.createElement('div');
+  div.className = 'alert error';
+  div.textContent = text;
+  box.append(div);
+}
+
 function openJoin(code, error, server) {
   $('#join-modal').hidden = false;
-  $('#join-error').innerHTML = '';
-  if (error) {
-    const div = document.createElement('div');
-    div.className = 'alert error';
-    div.textContent = error;
-    $('#join-error').append(div);
-  }
+  joinError(error);
   if (code) $('#j-code').value = code;
   if (SITE_MODE) $('#j-server').value = server || $('#j-server').value || app.serverName || localStorage.getItem(LS.server) || '';
+  if (!$('#j-email').value) $('#j-email').value = localStorage.getItem(LS.email) || '';
   $('#j-name').value = localStorage.getItem(LS.name) || 'Chromebook';
   $('#j-password').value = '';
-  const first = SITE_MODE && !$('#j-server').value ? '#j-server' : $('#j-code').value ? '#j-password' : '#j-code';
-  $(first).focus();
+  const empty = ['#j-server', '#j-code', '#j-email'].find((sel) => (sel !== '#j-server' || SITE_MODE) && !$(sel).value);
+  $(empty || '#j-password').focus();
 }
 
 $('#j-code').addEventListener('input', (e) => {
@@ -609,25 +767,29 @@ $('#j-code').addEventListener('input', (e) => {
 $('#join-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const code = $('#j-code').value.trim();
+  const email = $('#j-email').value.trim();
   const password = $('#j-password').value;
   const name = $('#j-name').value.trim() || 'Chromebook';
   let server = null;
   if (SITE_MODE) {
     server = normalizeServer($('#j-server').value, location.protocol);
-    if (server.error) return openJoin(code, server.error, $('#j-server').value);
+    if (server.error) { joinError(server.error); return $('#j-server').focus(); }
   }
-  if (code.replace(/-/g, '').length !== 8) return openJoin(code, 'The room code has 8 characters, like ABCD-EFGH.', $('#j-server').value);
+  if (code.replace(/-/g, '').length !== 8) { joinError('The room code has 8 characters, like ABCD-EFGH.'); return $('#j-code').focus(); }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { joinError('Enter the email of your Chicken Remote account.'); return $('#j-email').focus(); }
+  if (!password) { joinError('Enter your password.'); return $('#j-password').focus(); }
   localStorage.setItem(LS.name, name);
+  localStorage.setItem(LS.email, email);
   $('#join-modal').hidden = true;
   clearSession();
-  app.creds = { code, password, name };
+  app.creds = { code, email, password, name, deviceToken: deviceTokenFor(email) };
   if (SITE_MODE) {
-    connecting(`Connecting to ${server.name}…`, 'Checking room code and password.');
+    connecting(`Connecting to ${server.name}…`, 'Checking your room code, email and password.');
     app.pendingJoin = true;
     useServer(server);
     return;
   }
-  connecting('Checking room code and password…');
+  connecting('Checking your room code, email and password…');
   if (!send({ type: 'join', ...app.creds })) {
     show('dashboard');
     dashAlert('Not connected to the server yet. Try again in a moment.');
@@ -668,6 +830,7 @@ function capabilities() {
 // ================================================================== boot
 renderRecent();
 capabilities();
+spotlight();
 // A "Chromebook link" from the host panel: …/app/#server=<address>&code=<room code>.
 // The room code is removed from the address bar once read.
 function readLinkFragment() {

@@ -19,11 +19,14 @@ const { load } = require('./config');
 const { IceProvider } = require('./ice');
 const { SignalingHub, isLoopback } = require('./signaling');
 const { InputAgent } = require('./input');
+const { AccountStore } = require('./account');
+const { SmtpMailer } = require('./mailer');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.ico': 'image/x-icon', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
+  '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
 };
 
 const SECURITY_HEADERS = {
@@ -142,7 +145,9 @@ function start(overrides = {}) {
   const backend = overrides.backend || createBackend(config, log);
   const input = new InputAgent(backend, { log });
   const ice = new IceProvider(config);
-  const hub = new SignalingHub({ config, ice, input, log });
+  const accounts = overrides.accounts || new AccountStore({ dir: config.dataDir, log });
+  const mailer = overrides.mailer || new SmtpMailer();
+  const hub = new SignalingHub({ config, ice, input, accounts, mailer, log });
   input.onPanic = () => hub._endSession('host-panic-hotkey');
 
   const secure = Boolean(config.tlsCert && config.tlsKey);
@@ -201,6 +206,9 @@ function start(overrides = {}) {
     log(`  Host control panel (open on THIS computer): ${hostUrl}`);
     for (const u of lanUrls(config.publicPort, secure)) log(`  Client URL on the same network:             ${u}`);
     log(`  Input backend: ${backend.name}`);
+    log(accounts.exists
+      ? `  Account: ${accounts.email} (data in ${config.dataDir})`
+      : '  No account yet: create it in the host control panel.');
     log('');
     if (config.tunnel === 'cloudflared') {
       tunnelProc = startTunnel(config, log, (url) => { tunnelUrl = url; hub._sendHostState(); });
@@ -223,7 +231,7 @@ function start(overrides = {}) {
     ]);
   }
 
-  return { config, hub, input, backend, ready, stop };
+  return { config, hub, input, backend, accounts, mailer, ready, stop };
 }
 
 if (require.main === module) {

@@ -8,9 +8,9 @@ Play the games on your Windows gaming laptop from a Chromebook, using nothing bu
 ```
  Chromebook (Chrome only)                         Gaming laptop (Windows)
  ┌──────────────────────────┐                     ┌────────────────────────────────────────┐
- │ client page              │  1. room code +     │ Node.js server  (server/)              │
- │  · video player          │     password   ───▶ │  · signaling, auth, host approval      │
- │  · keyboard/mouse capture│  WebSocket (wss)    │  · public port 8080 (Chromebook)       │
+ │ client page              │  1. room code,      │ Node.js server  (server/)              │
+ │  · video player          │  email, password, ─▶│  · signaling, account, email codes     │
+ │  · keyboard/mouse capture│  email code (wss)   │  · public port 8080 (Chromebook)       │
  │  · stats + settings      │                     │  · control port 8081 (127.0.0.1 only)  │
  └──────────┬───────────────┘                     │                 ▲ input events          │
             │ 2. WebRTC (DTLS-SRTP, peer-to-peer) │                 │                       │
@@ -32,8 +32,9 @@ setup messages go through the server.
 
 The Chromebook app on the website is the same page the laptop serves, hosted by GitHub, so its address never
 changes and you can bookmark it. You enter the laptop's **computer address** from the host panel (for example
-`seasonal-deck-organisms-sf`), the room code and the password. The host panel's **Copy Chromebook link** button
-copies a link that fills in the address and room code for you.
+`seasonal-deck-organisms-sf`), the room code, and your account email and password. Then you type the 6-digit code
+that arrives in your Gmail. The host panel's **Copy Chromebook link** button copies a link that fills in the
+address and room code for you.
 
 The website app needs `start-host-anywhere.bat`: Chrome only lets an `https://` page reach the laptop through the
 tunnel's secure address. On the same Wi-Fi without the tunnel, open the `http://192.168.x.x:8080` link from the
@@ -56,6 +57,7 @@ The files in `../docs/` are generated. Edit `site/` (landing page) or `public/` 
 | **Google Chrome or Microsoft Edge** | Yes (you have Edge already) | Captures the screen and does hardware H.264 encoding through WebRTC. |
 | **Node.js LTS** (free, nodejs.org) | Yes | Runs the server. A web page can't press keys or move the mouse on Windows (browsers block that for safety), so a small local program has to do the input injection. Node also runs the signaling server. |
 | **PowerShell + .NET Framework** | Already part of Windows | `host-tools/input-helper.ps1` compiles a tiny C# helper that calls the Windows `SendInput` API, draws the red "REMOTE CONTROL ACTIVE" bar and registers the emergency hotkey. Nothing to install. |
+| **A Gmail account with an app password** | Yes | The laptop emails you a 6-digit sign-in code from your own Gmail. Google only allows that with an **app password**. See [Gmail sign-in codes](#gmail-sign-in-codes-app-password). |
 | **cloudflared** (free) | Only to connect from **another network** | Your laptop sits behind a home router, so the Chromebook at school can't reach it directly. A Cloudflare quick tunnel gives you a public `https://…trycloudflare.com` link without router setup. It also gives you HTTPS, so the password travels encrypted. |
 | **A TURN server** (free tier) | Only if a network blocks direct connections | Some school or hotel firewalls block peer-to-peer UDP. A TURN server relays the stream (still encrypted end to end). See [TURN](#turn-relay-for-strict-networks). |
 
@@ -77,7 +79,10 @@ chicken-remote/
 ├── server/
 │   ├── index.js                 ← starts both web servers, routing, security headers, tunnel
 │   ├── config.js                ← reads .env / environment variables
-│   ├── signaling.js             ← rooms, password check, host approval, sessions, reconnect tokens
+│   ├── signaling.js             ← rooms, sign-in, email codes, host approval, sessions, reconnect tokens
+│   ├── account.js               ← your account (data/account.json), sign-in codes, remembered Chromebooks
+│   ├── mailer.js                ← small built-in email sender (Gmail or any SMTP server, TLS only)
+│   ├── emails.js                ← the sign-in code and test emails
 │   ├── auth.js                  ← room codes, scrypt password hashing, brute-force limiter
 │   ├── ice.js                   ← STUN/TURN server list (incl. Cloudflare TURN credentials)
 │   ├── input.js                 ← validates remote input, tracks held keys, releases on disconnect
@@ -89,14 +94,16 @@ chicken-remote/
 │   └── input-helper.ps1         ← C# SendInput helper, red on-screen bar, panic hotkey
 ├── public/                      ← web pages
 │   ├── index.html               ← Chromebook client (dashboard + stream)
-│   ├── css/app.css              ← dark gaming theme
+│   ├── css/app.css              ← dark gaming theme and animations
+│   ├── fonts/                   ← Inter, Space Grotesk, JetBrains Mono (SIL Open Font License)
 │   ├── img/logo.svg
 │   ├── js/client.js             ← client logic: join, WebRTC receiver, HUD, reconnect
 │   ├── js/input.js              ← keyboard + mouse capture (pointer lock, raw mouse)
 │   ├── js/stats.js              ← FPS, ping, bitrate, loss, quality rating
-│   ├── js/common.js             ← quality ladder, adaptive controller, codec preference, WebCodecs probe
+│   ├── js/common.js             ← quality ladder, adaptive controller, codec preference, code boxes
 │   └── host/host.html, host.js  ← host control panel (only reachable from the laptop itself)
-├── site/                        ← GitHub website: landing page, its CSS and screenshots
+├── site/                        ← GitHub website: landing page, its CSS, animations and screenshots
+├── data/                        ← created on first start: account.json (never uploaded, ignored by git)
 ├── scripts/build-site.js        ← builds ../docs (landing page + Chromebook app) for GitHub Pages
 └── test/                        ← automated tests (see Testing)
 
@@ -114,7 +121,14 @@ chicken-remote/
    - `git clone -b claude/kind-pascal-5igs3j https://github.com/elproramen-blip/input-buffer.git` and open `input-buffer\chicken-remote`.
 3. Optional, only for different networks: **install cloudflared**. Open *PowerShell* and run
    `winget install --id Cloudflare.cloudflared`, then close PowerShell.
-4. Optional: copy `.env.example` to `.env` and set `HOST_NAME` (shown on the Chromebook) or a fixed `HOST_PASSWORD`.
+4. **Make a Gmail app password** (see [Gmail sign-in codes](#gmail-sign-in-codes-app-password)). Keep it handy.
+5. **Create your account.** Double-click `start-host.bat`. The host panel opens at `http://localhost:8081` and asks for:
+   - a computer name (shown on the Chromebook, e.g. *Acer Nitro V 15*),
+   - your **Gmail address** and a **password** for Chicken Remote (at least 8 characters, not your Google password),
+   - the **app password** from step 4.
+
+   Click **Create account & email me a code**. A 6-digit code arrives in your Gmail within a few seconds; type it
+   in to confirm the address. The account is saved on the laptop in `data/account.json`, so you only do this once.
 
 ## Every time you want to play
 
@@ -122,7 +136,7 @@ chicken-remote/
 
 1. Double-click **`start-host.bat`** (same Wi-Fi) or **`start-host-anywhere.bat`** (school or any other network).
    - First start: it installs dependencies (about 10 s). If Windows Firewall asks about Node.js, allow **Private networks**.
-2. The host panel opens at `http://localhost:8081`. Choose a password and click **Create Room**.
+2. The host panel opens at `http://localhost:8081` and opens a private room for you.
 3. Note the **room code** (e.g. `K7QM-3XRA`) and what *Connect from the Chromebook* shows:
    - *Anywhere* (`start-host-anywhere.bat`): the **computer address**, e.g. `seasonal-deck-organisms-sf`. It shows
      up a few seconds after start and changes every time you start. **Copy Chromebook link** copies a link to the
@@ -133,11 +147,13 @@ chicken-remote/
 **On the Chromebook**
 
 1. Open <https://elproramen-blip.github.io/input-buffer/app/> (or the link you copied, or on the same Wi-Fi the
-   `http://192.168.x.x:8080` link) and click **Join Room**. Enter the computer address (website only), the code,
-   the password and a device name.
-2. On the laptop, a **Connection request** pops up. Click **Approve & share screen**, choose **Entire screen**
-   and tick **Also share system audio**.
-3. The stream starts. Click the video to capture the mouse, and press **Fullscreen** in the top bar.
+   `http://192.168.x.x:8080` link) and click **Join Room**. Enter the computer address (website only), the room
+   code, your account **email** and **password**, and a device name.
+2. A 6-digit code arrives in your Gmail. Type it in. Tick **Remember this Chromebook** to skip the email code on
+   this Chromebook for 30 days.
+3. On the laptop, a **Connection request** pops up, marked *Email code verified* (or *Trusted device*). Click
+   **Approve & share screen**, choose **Entire screen** and tick **Also share system audio**.
+4. The stream starts. Click the video to capture the mouse, and press **Fullscreen** in the top bar.
 
 To stop: click **Disconnect** on either side, close the host tab, press **Ctrl+Alt+Shift+X** on the laptop,
 or close the console window.
@@ -185,25 +201,61 @@ bitrate (auto or 3 to 40 Mbps), content type (Gaming = keep frame rate, Desktop 
   one-time token. If the video connection breaks, the host restarts ICE and, if that fails, builds a fresh connection.
   If the host restarts, the client keeps retrying, and you approve it again.
 
+## Gmail sign-in codes (app password)
+
+Every sign-in from a Chromebook needs a 6-digit code that the laptop emails to you. The laptop sends it from your
+own Gmail through Gmail's mail server (`smtp.gmail.com`, port 465, TLS). Google only lets programs send mail this
+way with an **app password**, a separate 16-letter password just for Chicken Remote:
+
+1. Turn on **2-Step Verification** for your Google account:
+   <https://myaccount.google.com/signinoptions/two-step-verification>.
+   App passwords only exist once it is on.
+2. Open <https://myaccount.google.com/apppasswords>, type the name `Chicken Remote` and click **Create**.
+3. Copy the 16 letters (spaces don't matter) into the host panel: during account setup, or later under
+   **Account → Email settings**, which sends a test email before saving.
+
+Notes:
+
+- The app password can only send mail through Gmail. It can't be used to sign in to your Google account, and you
+  can delete it at any time on the same page (then enter a new one in the host panel).
+- School Google accounts often don't allow app passwords. Use a personal Gmail.
+- The codes come from and go to the same Gmail address, so they show up in your own inbox. If one doesn't arrive,
+  check **Spam** and press **Send a new code** after 30 seconds.
+- Another email service works too: in the host panel open **Use a different email service (SMTP)** and tick
+  *Send codes through my own SMTP server instead of Gmail*.
+
+**Forgot your password?** In the host panel click **Change password → Forgot your password?**. A code is sent to
+your Gmail and you choose a new password. Changing or resetting the password signs out every remembered Chromebook. To
+start over completely, stop the server and delete `data/account.json`.
+
 ## Security
 
-- **Three locks**: room code (≈40 bits, random) + password (scrypt-hashed in memory, never stored on the
-  Chromebook) + **a click on the laptop** for every new device. Nothing is forwarded before approval.
-- **Brute-force protection**: wrong code and wrong password give the same error. 5 failures from one IP in
-  15 min lock that IP (the real IP is used even behind the tunnel). 10 failures against the room rotate the room
-  code automatically and warn you.
+- **Four locks**: room code (≈40 bits, random) + your account password (scrypt-hashed, stored only on the laptop,
+  never on the Chromebook) + **a 6-digit code emailed to your Gmail** + **a click on the laptop** for every new
+  connection. Nothing is forwarded before approval.
+- **Email codes**: single use, valid for 10 minutes, 5 tries each. A new code can be requested after 30 s. The
+  laptop sends at most 6 code emails per 15 minutes, and after 10 wrong codes in an hour (all devices together)
+  code sign-in pauses for up to an hour. A code is only emailed after the room code, email and password
+  are all correct.
+- **Remembered Chromebooks** skip only the email code, never the approval click. They are remembered for 30 days
+  with a random 256-bit token (only its SHA-256 hash is kept on the laptop), listed under **Account → Trusted
+  Chromebooks** and removable one by one or all at once (**Sign out all devices**).
+- **Brute-force protection**: a wrong room code, email or password all give the same error. 5 failures from one
+  IP in 15 min lock that IP (the real IP is used even behind the tunnel). 10 failures against the room rotate the
+  room code automatically and warn you.
 - **Host-only control port**: the host panel and the input path listen on `127.0.0.1:8081` only and reject
   WebSocket connections from any other origin, so neither other machines nor other websites can reach them. The
   host page is not served on the public port at all.
 - **Server-side gate**: the server drops input unless an approved session exists and input is enabled.
 - **Encryption**: WebRTC media and data channels are always encrypted (DTLS-SRTP). Use the `https://` tunnel
   link so the password and signaling are encrypted too. On plain `http://` LAN links only your local network
-  could see them.
+  could see them. Gmail is always reached over TLS, and the mail sender never sends an email password over an
+  unencrypted connection.
 - **Always visible**: red **REMOTE CONTROL ACTIVE** bar on the laptop screen (always on top, click-through), red
   banner + tab title in the host panel, Chrome's own "sharing your screen" indicator. **Ctrl+Alt+Shift+X** on the
   laptop keyboard kills the session instantly; all held keys and buttons are released on every disconnect.
-- **The website is only files.** GitHub serves the page and nothing else: your password and the stream go from
-  Chrome straight to your laptop, never through GitHub.
+- **The website is only files.** GitHub serves the page and nothing else: your password, the email code and the
+  stream go from Chrome straight to your laptop, never through GitHub. Your account lives only on the laptop.
 - One controlling device at a time. Approving a new one disconnects the old one (you're warned first).
 - Reconnect tokens are 256-bit, single-use (rotated on every resume) and expire after `RESUME_GRACE_SECONDS`.
   You can turn quick reconnect off in the host panel; then every reconnect needs approval.
@@ -249,7 +301,10 @@ checkbox lets you test the relay.
 |---|---|
 | `Input: dryrun (not injecting)` in the host panel | You're not on Windows, or `INPUT_BACKEND=dryrun` is set in `.env`. |
 | Keys work in Notepad but not in a game | Run `start-host.bat` as administrator (game is elevated) or the game uses anti-cheat that blocks injected input. |
-| "Room code or password is incorrect" | Check the code on the host panel. After 5 tries wait 15 min. |
+| "Room code, email or password is incorrect" | Check the code on the host panel and use your Chicken Remote password (not your Google password). After 5 tries wait 15 min. |
+| No code email arrives | Check Spam. In the host panel open **Account → Email settings** and press **Send test email & save**; it shows Gmail's answer if sending fails. |
+| "Gmail did not accept the app password" | Make a new app password (2-Step Verification must be on) and paste it in **Email settings**. Your normal Gmail password doesn't work there. |
+| Forgot the account password | Host panel → **Change password → Forgot your password?** (a code goes to your Gmail), or delete `data/account.json` and set up again. |
 | No "Anywhere" link / no computer address | `cloudflared` isn't installed or the tunnel is blocked. Check the console window. |
 | Website says *Couldn't reach your computer at "…"* | Start the laptop with `start-host-anywhere.bat`. The address changes on every start, so check it in the host panel. |
 | Website says it can only use the secure https address | You entered the `http://192.168…` link. Enter the computer address instead, or open the `http://192.168…` link itself. |
@@ -263,15 +318,16 @@ checkbox lets you test the relay.
 
 ```
 npm install
-npm test                      # unit + server integration tests (auth, signaling, approval, rate limits, reconnect, input)
+npm test                      # unit + server integration tests (accounts, email codes, SMTP, signaling, approval, rate limits, reconnect, input)
 npm install --no-save playwright && npx playwright install chromium
-npm run test:e2e              # real Chromium host + client: video, H.264, keyboard, mouse, quality, reconnect, website
+npm run test:e2e              # real Chromium host + client: account setup, email codes, video, H.264, keyboard, mouse, quality, reconnect, website
 npm run build:site            # rebuild ../docs (the GitHub website) after changing site/ or public/
 SITE_IMG_DIR=site/img npm run test:e2e   # also re-take the website screenshots, then build:site again
 ```
 
 The website test serves `docs/` the way GitHub Pages does and connects through a stand-in
-`*.trycloudflare.com` address over `wss://`, using a self-signed certificate (needs `openssl`).
+`*.trycloudflare.com` address over `wss://`, using a self-signed certificate (needs `openssl`). Emails go to a
+small fake mail server inside the tests, so no real mail is sent.
 
 On Linux/macOS the server uses the dry-run input backend automatically, so you can test everything except the
 actual Windows input injection.

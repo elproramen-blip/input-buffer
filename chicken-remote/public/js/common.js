@@ -215,3 +215,108 @@ export function normalizeServer(input, pageProtocol = 'https:') {
 export function wsUrl(path) {
   return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`;
 }
+
+// --------------------------------------------------------------- UI helpers
+
+// Six one-digit boxes for an emailed code. Typing moves to the next box,
+// Backspace goes back, and pasting (or browser autofill) spreads the digits
+// over the boxes. onComplete fires once every box has a digit.
+export function codeBoxes(container, { length = 6, onComplete = () => {} } = {}) {
+  container.classList.add('code-boxes');
+  container.setAttribute('role', 'group');
+  container.setAttribute('aria-label', `${length}-digit code`);
+  const boxes = [];
+  for (let i = 0; i < length; i++) {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.inputMode = 'numeric';
+    input.autocomplete = i === 0 ? 'one-time-code' : 'off';
+    input.spellcheck = false;
+    input.setAttribute('aria-label', `Digit ${i + 1}`);
+    boxes.push(input);
+  }
+  container.replaceChildren(...boxes);
+  const value = () => boxes.map((b) => b.value).join('');
+  const mark = () => {
+    container.classList.remove('error', 'ok');
+    for (const b of boxes) b.classList.toggle('filled', Boolean(b.value));
+    if (value().length === length) onComplete(value());
+  };
+  const fill = (from, digits) => {
+    let i = from;
+    for (const d of digits) {
+      if (i >= length) break;
+      boxes[i++].value = d;
+    }
+    boxes[Math.min(i, length - 1)].focus();
+    mark();
+  };
+  boxes.forEach((box, i) => {
+    box.addEventListener('input', () => {
+      const digits = box.value.replace(/\D/g, '');
+      box.value = '';
+      if (digits) fill(i, digits);
+      else mark();
+    });
+    box.addEventListener('paste', (e) => {
+      const digits = (e.clipboardData?.getData('text') || '').replace(/\D/g, '');
+      if (!digits) return;
+      e.preventDefault();
+      fill(digits.length >= length ? 0 : i, digits);
+    });
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Backspace' && !box.value && i > 0) {
+        e.preventDefault();
+        boxes[i - 1].value = '';
+        boxes[i - 1].focus();
+        mark();
+      } else if (e.key === 'ArrowLeft' && i > 0) {
+        e.preventDefault(); boxes[i - 1].focus();
+      } else if (e.key === 'ArrowRight' && i < length - 1) {
+        e.preventDefault(); boxes[i + 1].focus();
+      }
+    });
+    box.addEventListener('focus', () => box.select());
+  });
+  return {
+    el: container,
+    value,
+    focus: () => (boxes.find((b) => !b.value) || boxes[length - 1]).focus(),
+    clear() { for (const b of boxes) b.value = ''; mark(); },
+    disable(on) { for (const b of boxes) b.disabled = on; },
+    error() {
+      container.classList.remove('error');
+      void container.offsetWidth; // restart the shake animation
+      container.classList.add('error');
+      for (const b of boxes) b.value = '';
+      for (const b of boxes) b.classList.remove('filled');
+      boxes[0].focus();
+    },
+    ok() { container.classList.add('ok'); },
+  };
+}
+
+// Cards with the "spot" class get a glow that follows the mouse.
+export function spotlight() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.addEventListener('pointermove', (e) => {
+    const card = e.target.closest?.('.spot');
+    if (!card) return;
+    const r = card.getBoundingClientRect();
+    card.style.setProperty('--mx', `${e.clientX - r.left}px`);
+    card.style.setProperty('--my', `${e.clientY - r.top}px`);
+  }, { passive: true });
+}
+
+// Put a button into its loading state until the returned function is called.
+export function busy(btn) {
+  if (!btn) return () => {};
+  btn.classList.add('loading');
+  btn.disabled = true;
+  return () => { btn.classList.remove('loading'); btn.disabled = false; };
+}
+
+export function countdown(seconds) {
+  const s = Math.max(0, Math.ceil(seconds));
+  return s >= 60 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : `${s}s`;
+}

@@ -3,16 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="cr-mode" content="site">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self' blob:; connect-src 'self' wss: ws:; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a0c12">
+  <meta name="theme-color" content="#07080d">
+  <meta name="color-scheme" content="dark">
   <title>Chicken Remote</title>
   <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/app.css">
   <script type="module" src="js/client.js"></script>
 </head>
 <body>
+<div class="bg-fx" aria-hidden="true"><i></i><i></i><i></i></div>
 
 <!-- ============================== DASHBOARD ============================== -->
 <div class="app" id="view-dashboard">
@@ -29,31 +32,39 @@
 
   <div id="dash-alerts"></div>
 
+  <div class="hello reveal">
+    <h2>Ready to play?</h2>
+    <p>Sign in to your laptop and stream it right here. No installs on this Chromebook.</p>
+  </div>
+
   <div class="grid cols-3">
-    <button class="card tile" id="btn-connect">
+    <button class="card tile spot reveal" id="btn-connect" style="--i:1">
       <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M10 9l3 1.5L10 12z" fill="currentColor"/></svg></div>
       <strong>Connect to Computer</strong>
       <span id="connect-sub">Reconnect to your last computer.</span>
+      <svg class="go" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
     </button>
-    <button class="card tile secondary" id="btn-create">
+    <button class="card tile secondary spot reveal" id="btn-create" style="--i:2">
       <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>
       <strong>Create Room</strong>
-      <span>Turn a computer into a host.</span>
+      <span>Set up a laptop as the host.</span>
+      <svg class="go" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
     </button>
-    <button class="card tile secondary" id="btn-join">
+    <button class="card tile secondary spot reveal" id="btn-join" style="--i:3">
       <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg></div>
       <strong>Join Room</strong>
-      <span>Enter a room code and password.</span>
+      <span>Room code, email and password.</span>
+      <svg class="go" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
     </button>
   </div>
 
   <div class="grid cols-2" style="margin-top:18px">
-    <section class="card">
+    <section class="card spot reveal" style="--i:4">
       <h3>Recent connections</h3>
       <ul class="list" id="recent-list"></ul>
       <div class="empty" id="recent-empty">No recent connections yet. Join a room to get started.</div>
     </section>
-    <section class="card">
+    <section class="card spot reveal" style="--i:5">
       <h3>Connection status</h3>
       <div class="kv" id="st-address-row" hidden><span>Computer address</span><b id="st-address">Not set</b></div>
       <div class="kv"><span>Signaling server</span><b id="st-server">Connecting…</b></div>
@@ -65,18 +76,43 @@
       <div class="kv"><span>Keyboard capture (Keyboard Lock)</span><b id="st-kblock">-</b></div>
     </section>
   </div>
-  <footer class="note">Only connects to computers whose owner approves you. Your password is never stored on this device.</footer>
+  <footer class="note">Every connection needs your password, a code sent to your email and a click on the laptop. Your password is never stored on this device.</footer>
 </div>
 
 <!-- ============================== CONNECTING ============================= -->
 <div class="app" id="view-connecting" hidden>
   <div class="center-screen">
     <div>
-      <div class="spinner"></div>
+      <div class="radar"><span></span><span></span><span></span><img src="img/logo.svg" alt=""></div>
       <h2 id="connecting-title">Connecting…</h2>
-      <p id="connecting-sub" style="color:var(--muted)"></p>
-      <button class="btn ghost" id="btn-cancel">Cancel</button>
+      <p id="connecting-sub" class="muted"></p>
+      <ul class="checklist" id="connecting-steps" hidden></ul>
+      <div><button class="btn ghost" id="btn-cancel">Cancel</button></div>
     </div>
+  </div>
+</div>
+
+<!-- ============================== EMAIL CODE ============================= -->
+<div class="app" id="view-code" hidden>
+  <div class="center-screen">
+    <form class="card modal" id="code-form" autocomplete="off" novalidate>
+      <div class="mail-art"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg></div>
+      <div class="center">
+        <h2>Check your email</h2>
+        <p>Enter the 6-digit code we sent to <b id="code-email"></b>.</p>
+        <p class="sending" id="code-sending" hidden>Sending the code…</p>
+      </div>
+      <div id="code-boxes"></div>
+      <p class="center muted small" id="code-expires"></p>
+      <label class="check"><input type="checkbox" id="code-remember"> <span>Remember this Chromebook for 30 days <span class="muted">(skip the email code next time; your password and the laptop's approval are still needed)</span></span></label>
+      <div class="alert error form-error" id="code-error" role="alert"></div>
+      <button class="btn block" type="submit" id="code-submit">Verify &amp; connect</button>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="btn link" id="code-resend">Send a new code</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn link" id="code-cancel">Cancel</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -137,20 +173,23 @@
 
 <!-- ============================== MODALS ================================ -->
 <div class="modal-backdrop" id="join-modal" hidden>
-  <form class="card modal" id="join-form" autocomplete="off">
-    <h2>Join a room</h2>
-    <p>Get the room code and password from the host control panel on your computer.</p>
+  <form class="card modal" id="join-form" autocomplete="off" novalidate>
+    <h2>Sign in to your computer</h2>
+    <p>Use the room code from the host panel and the email and password of the account you created on your laptop.</p>
     <div id="join-error"></div>
     <label class="field" id="j-server-field" hidden><span>Computer address</span>
       <input type="text" id="j-server" placeholder="seasonal-deck-organisms-sf" maxlength="200" spellcheck="false" autocapitalize="off" autocomplete="off">
       <small class="hint">Shown in the host panel on your laptop. It changes each time the laptop starts.</small>
     </label>
     <label class="field"><span>Room code</span><input class="code-input" type="text" id="j-code" placeholder="ABCD-EFGH" maxlength="9" required autocapitalize="characters" spellcheck="false"></label>
-    <label class="field"><span>Password</span><input type="password" id="j-password" required maxlength="128" autocomplete="current-password"></label>
+    <label class="field"><span>Email</span><input type="email" id="j-email" required maxlength="254" placeholder="you@gmail.com" autocomplete="username" spellcheck="false" autocapitalize="off"></label>
+    <label class="field"><span>Password</span><input type="password" id="j-password" required maxlength="128" autocomplete="current-password">
+      <small class="hint">Forgot it? Reset it in the host panel on your laptop.</small>
+    </label>
     <label class="field"><span>This device's name</span><input type="text" id="j-name" maxlength="40" placeholder="School Chromebook"></label>
     <div class="actions">
       <button type="button" class="btn ghost" id="j-cancel">Cancel</button>
-      <button type="submit" class="btn">Connect</button>
+      <button type="submit" class="btn" id="j-submit">Sign in</button>
     </div>
   </form>
 </div>
@@ -159,11 +198,11 @@
   <div class="card modal">
     <h2>Create a room on your computer</h2>
     <p>Rooms are created on the computer you want to control (the <b>host</b>), because only it can share its screen and accept your keyboard and mouse.</p>
-    <ol style="color:var(--muted);font-size:14px;line-height:1.7;padding-left:18px">
-      <li>On the host, start Chicken Remote (<code>start-host.bat</code>).</li>
+    <ol class="steps-list">
+      <li>On the laptop, start Chicken Remote (<code>start-host-anywhere.bat</code>).</li>
       <li>The host panel opens at <code>http://localhost:8081</code>.</li>
-      <li>Set a password and click <b>Create Room</b>.</li>
-      <li>Back here, click <b>Join Room</b> and enter the code.</li>
+      <li>Create your account: email, password and a Gmail app password. Type the code we email you.</li>
+      <li>Your room opens. Back here, click <b>Join Room</b> and sign in.</li>
     </ol>
     <p id="create-download" hidden>New here? Read the <a href="../#setup">setup guide</a> or
       <a href="https://github.com/elproramen-blip/input-buffer/archive/refs/heads/claude/kind-pascal-5igs3j.zip">download Chicken Remote for Windows</a>.</p>

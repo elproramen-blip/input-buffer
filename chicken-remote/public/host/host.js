@@ -2,8 +2,9 @@
 // approved client, applies quality settings, and forwards input events from
 // the client's data channels to the local server (which injects them).
 import {
-  $, toast, fmtBitrate, DEFAULT_QUALITY, RESOLUTIONS, FPS_OPTIONS, buildLadder,
+  $, toast, fmtBitrate, timeAgo, DEFAULT_QUALITY, RESOLUTIONS, FPS_OPTIONS, buildLadder,
   preferCodecs, probeHardware, createChannels, wsUrl, adaptStep, withStartBitrate,
+  codeBoxes, spotlight, busy, countdown,
 } from '/js/common.js';
 
 const params = new URLSearchParams(location.search);
@@ -33,12 +34,46 @@ const state = {
 window.__host = state; // exposed for debugging and automated tests
 state.chromebookLink = () => chromebookLink(state.server || {});
 
-// ------------------------------------------------------------------ logging
-function log(text) {
-  const el = $('#log');
-  const line = `${new Date().toLocaleTimeString()}  ${text}\n`;
-  el.textContent = (line + el.textContent).slice(0, 8000);
+// ------------------------------------------------------------------ activity
+const LEVEL_ICON = { good: '✓', warn: '!', bad: '✕', info: 'i' };
+const seenActivity = new Set();
+state.localActivity = [];
+
+function log(text, level = 'info') {
+  state.localActivity.push({ t: Date.now(), level, text });
+  if (state.localActivity.length > 60) state.localActivity.shift();
+  renderActivity();
 }
+
+function renderActivity() {
+  const items = [...(state.server?.activity || []), ...state.localActivity].sort((a, b) => b.t - a.t).slice(0, 60);
+  const ul = $('#activity');
+  const key = items.map((it) => `${it.t}|${it.text}`).join('\n');
+  if (ul.dataset.key === key) return;
+  ul.dataset.key = key;
+  if (!items.length) {
+    const li = document.createElement('li');
+    li.className = 'info';
+    li.innerHTML = '<span class="ic">i</span><span class="muted">Nothing yet. Sign-ins, codes and connections show up here.</span><time></time>';
+    return ul.replaceChildren(li);
+  }
+  ul.replaceChildren(...items.map((it) => {
+    const id = `${it.t}|${it.text}`;
+    const li = document.createElement('li');
+    li.className = `${it.level}${seenActivity.has(id) ? ' seen' : ''}`;
+    seenActivity.add(id);
+    const ic = document.createElement('span');
+    ic.className = 'ic';
+    ic.textContent = LEVEL_ICON[it.level] || 'i';
+    const text = document.createElement('span');
+    text.textContent = it.text;
+    const time = document.createElement('time');
+    time.textContent = new Date(it.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    li.append(ic, text, time);
+    return li;
+  }));
+}
+
 function alertBox(text, kind = 'error') {
   const div = document.createElement('div');
   div.className = `alert ${kind}`;
@@ -58,6 +93,7 @@ function connect() {
   ws.onclose = () => {
     if (state.ws !== ws) return;
     setPill('#server-pill', 'bad', 'Server offline, retrying…');
+    releaseAll();
     teardownSession('server-offline');
     setTimeout(connect, 2000);
   };
@@ -66,39 +102,46 @@ function connect() {
 
 function send(msg) {
   if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg));
+  else toast('Not connected to the Chicken Remote server.');
 }
+
+const REQUEST_CLOSED = {
+  timeout: 'A connection request timed out',
+  cancelled: 'A device cancelled its connection request',
+  'host-offline': 'A connection request was dropped (panel offline)',
+  'room-code-changed': 'A connection request was dropped (room code changed)',
+  'room-closed': 'A connection request was dropped (room closed)',
+};
 
 function onServer(msg) {
   switch (msg.type) {
     case 'host-state': return renderState(msg);
+    case 'account-result': return onAccountResult(msg);
     case 'error': return alertBox(msg.message);
-    case 'security-alert': log(`SECURITY: ${msg.message}`); return alertBox(msg.message, 'warn');
+    case 'security-alert': return alertBox(msg.message, 'warn');
     case 'replaced': return alertBox(msg.message, 'warn');
     case 'join-request':
-      log(`Connection request from ${msg.name} (${msg.ip})`);
       state.pendingQueue.push(msg);
       return showNextRequest();
     case 'join-resolved':
       state.pendingQueue = state.pendingQueue.filter((r) => r.requestId !== msg.requestId);
       if (state.currentRequest?.requestId === msg.requestId) closeRequest();
-      if (!msg.approved && msg.reason && msg.reason !== 'denied') log(`Request closed (${msg.reason})`);
+      if (!msg.approved && REQUEST_CLOSED[msg.reason]) log(REQUEST_CLOSED[msg.reason], 'warn');
       return showNextRequest();
     case 'session-start':
       state.sessionId = msg.sessionId;
       state.sessionName = msg.name;
-      log(`${msg.name} connected, remote control active`);
       return startPeer();
     case 'signal':
       if (msg.sessionId === state.sessionId) onSignal(msg.data);
       return;
     case 'peer-disconnected':
-      log(`${state.sessionName}: signaling dropped, holding session for ${msg.graceSeconds}s`);
+      log(`${state.sessionName} lost its connection; keeping the session for ${msg.graceSeconds}s`, 'warn');
       return;
     case 'peer-resumed':
-      log(`${state.sessionName} reconnected`);
+      log(`${state.sessionName} reconnected`, 'good');
       return;
     case 'session-ended':
-      log(`Session ended (${msg.reason})`);
       return teardownSession(msg.reason);
     default:
   }
@@ -110,20 +153,203 @@ function setPill(sel, kind, text) {
   el.querySelector('span:last-child').textContent = text;
 }
 
+// ---------------------------------------------------------------- UI state
+const ui = {
+  busy: new Map(),        // account operation -> release()
+  celebrating: false,
+  roomClosedByUser: false,
+  roomRequested: false,
+  challengeKey: '',
+  challengeClock: null,
+  closedRequests: new Set(),
+  code: null,
+  celebrateTimer: null,
+};
+
+// Buttons show a spinner until the server answers (or 30 s pass).
+function hold(op, btn) {
+  release(op);
+  const done = busy(btn);
+  const timer = setTimeout(() => release(op), 30000);
+  ui.busy.set(op, () => { clearTimeout(timer); done(); });
+}
+function release(op) {
+  ui.busy.get(op)?.();
+  ui.busy.delete(op);
+}
+function releaseAll() { for (const op of [...ui.busy.keys()]) release(op); }
+
+function formError(form, message, input) {
+  form.querySelector('.form-error').textContent = message || '';
+  for (const el of form.querySelectorAll('.invalid')) el.classList.remove('invalid');
+  if (input) {
+    void input.offsetWidth;
+    input.classList.add('invalid');
+    input.focus();
+  }
+}
+
+function show(view) {
+  for (const v of ['loading', 'setup', 'main']) $(`#view-${v}`).hidden = v !== view;
+}
+
 // --------------------------------------------------------------- rendering
 function renderState(s) {
   state.server = s;
-  const hasRoom = Boolean(s.room);
-  $('#setup-form').hidden = hasRoom;
-  $('#room-view').hidden = !hasRoom;
-  $('#preset-note').hidden = !s.hasPresetPassword;
-  if (!$('#host-name').value) $('#host-name').value = s.defaultHostName || '';
-  if (hasRoom) {
-    $('#room-code').textContent = s.room.code;
-    $('#room-host-name').textContent = s.room.hostName;
+  const view = ui.celebrating || !s.account || s.accountChallenge?.purpose === 'reset' ? 'setup' : 'main';
+  show(view);
+  if (view === 'setup') renderSetup(s);
+  else { ui.challengeClock = null; ui.challengeKey = ''; }
+  renderAccount(s);
+  renderRoom(s);
+  renderSession(s);
+  renderActivity();
+  queuePending(s);
+  if (s.account && !s.room && !ui.roomClosedByUser && !ui.celebrating && !ui.roomRequested) {
+    ui.roomRequested = true;
+    send({ type: 'create-room' });
   }
-  renderConnectInfo(s);
+  if (s.room || !s.account) ui.roomRequested = false;
+}
 
+function setSteps(active) {
+  for (const st of document.querySelectorAll('#setup-steps .st')) {
+    const n = Number(st.dataset.step);
+    st.classList.toggle('done', n < active);
+    st.classList.toggle('active', n === active);
+  }
+}
+
+function renderSetup(s) {
+  const ch = s.accountChallenge;
+  const min = s.minPassword || 8;
+  $('#setup-steps').hidden = Boolean(s.account) && !ui.celebrating;
+  $('#setup-done').hidden = !ui.celebrating;
+  $('#setup-form').hidden = ui.celebrating || Boolean(ch);
+  $('#verify-form').hidden = ui.celebrating || !ch;
+  if (ui.celebrating) return setSteps(3);
+  if (!ch) {
+    setSteps(1);
+    ui.challengeClock = null;
+    ui.challengeKey = '';
+    if (!$('#host-name').value) $('#host-name').value = s.defaultHostName || '';
+    $('.min-pw').textContent = `(at least ${min} characters)`;
+    return;
+  }
+  setSteps(2);
+  const reset = ch.purpose === 'reset';
+  $('#verify-title').textContent = reset ? 'Reset your password' : 'Check your email';
+  $('#verify-email').textContent = ch.emailHint;
+  $('#reset-fields').hidden = !reset;
+  $('#verify-submit').textContent = reset ? 'Change password' : 'Verify email';
+  $('#verify-cancel').textContent = reset ? 'Cancel' : 'Use a different email';
+  ui.challengeClock = { resendAt: Date.now() + ch.resendIn * 1000, expiresAt: Date.now() + ch.expiresIn * 1000 };
+  tickChallenge();
+  const key = `${ch.purpose}|${ch.emailHint}`;
+  if (ui.challengeKey !== key) {
+    // Just switched to the code step.
+    ui.challengeKey = key;
+    formError($('#verify-form'), '');
+    $('#reset-password').value = $('#reset-password2').value = '';
+    ui.code.clear();
+    setTimeout(() => ui.code.focus(), 60);
+  }
+}
+
+function tickChallenge() {
+  const c = ui.challengeClock;
+  if (!c) return;
+  const now = Date.now();
+  const wait = Math.ceil((c.resendAt - now) / 1000);
+  const btn = $('#verify-resend');
+  if (!ui.busy.has('resend')) {
+    btn.disabled = wait > 0;
+    btn.textContent = wait > 0 ? `Send a new code in ${wait}s` : 'Send a new code';
+  }
+  const left = (c.expiresAt - now) / 1000;
+  $('#verify-expires').textContent = left > 0 ? `The code expires in ${countdown(left)}.` : 'The code expired. Send a new one.';
+}
+setInterval(tickChallenge, 500);
+
+function celebrate(title, text) {
+  ui.celebrating = true;
+  $('#done-title').textContent = title;
+  $('#done-text').textContent = text;
+  renderState(state.server);
+  clearTimeout(ui.celebrateTimer);
+  ui.celebrateTimer = setTimeout(() => {
+    ui.celebrating = false;
+    renderState(state.server);
+  }, 2400);
+}
+
+function renderAccount(s) {
+  const a = s.account;
+  $('#account-pill').hidden = !a;
+  if (!a) return;
+  $('#account-pill-text').textContent = a.emailHint;
+  $('#acct-shown-email').textContent = a.email;
+  $('#acct-shown-name').textContent = a.computerName;
+  $('#acct-mail-desc').textContent = !a.mail ? 'Not set'
+    : a.mail.provider === 'gmail' ? `Gmail · ${a.mail.user}` : `${a.mail.host}:${a.mail.port} (${a.mail.security})`;
+  const list = $('#device-list');
+  const key = JSON.stringify(a.devices);
+  if (list.dataset.key !== key) {
+    list.dataset.key = key;
+    list.replaceChildren(...a.devices.map((d) => {
+      const row = document.createElement('div');
+      row.className = 'device-row';
+      row.innerHTML = '<div class="avatar-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg></div>';
+      const grow = document.createElement('div');
+      grow.className = 'grow';
+      const name = document.createElement('div');
+      name.textContent = d.name;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      const days = Math.max(0, Math.ceil((d.expiresAt - Date.now()) / 86400000));
+      meta.textContent = `Last used ${timeAgo(d.lastUsedAt || d.createdAt)} · trusted for ${days} more ${days === 1 ? 'day' : 'days'}`;
+      grow.append(name, meta);
+      const btn = document.createElement('button');
+      btn.className = 'btn ghost small';
+      btn.dataset.remove = d.id;
+      btn.textContent = 'Remove';
+      row.append(grow, btn);
+      return row;
+    }));
+  }
+  $('#devices-empty').hidden = a.devices.length > 0;
+  $('#devices-clear').hidden = a.devices.length < 2;
+}
+
+function renderRoomCode(code) {
+  const el = $('#room-code');
+  if (el.dataset.code === code) return;
+  el.dataset.code = code;
+  el.setAttribute('aria-label', `Room code ${code}`);
+  let i = 0;
+  el.replaceChildren(...[...code].map((ch) => {
+    const span = document.createElement('span');
+    if (ch === '-') {
+      span.className = 'dash';
+    } else {
+      span.className = 'ch';
+      span.style.setProperty('--i', i++);
+    }
+    span.textContent = ch;
+    return span;
+  }));
+}
+
+function renderRoom(s) {
+  $('#room-view').hidden = !s.room;
+  $('#room-closed').hidden = Boolean(s.room) || !ui.roomClosedByUser;
+  if (!s.room) return;
+  renderRoomCode(s.room.code);
+  $('#room-host-name').textContent = s.room.hostName;
+  renderConnectInfo(s);
+}
+
+function renderSession(s) {
   const backend = s.inputBackend;
   setPill('#input-pill', backend === 'windows' ? 'good' : 'warn',
     backend === 'windows' ? 'Input: Windows' : `Input: ${backend} (not injecting)`);
@@ -135,9 +361,11 @@ function renderState(s) {
 
   const sess = s.session;
   $('#control-banner').hidden = !sess;
+  document.body.classList.toggle('live', Boolean(sess));
   if (sess) {
     $('#banner-title').textContent = s.inputEnabled ? 'REMOTE CONTROL ACTIVE' : 'REMOTE VIEWING (input paused)';
-    $('#banner-meta').textContent = `${sess.name} · ${sess.ip}${sess.suspended ? ' · reconnecting…' : ''}`;
+    const how = sess.verifiedBy === 'trusted-device' ? 'trusted device' : 'email code verified';
+    $('#banner-meta').textContent = `${sess.name} · ${sess.ip} · ${how}${sess.suspended ? ' · reconnecting…' : ''}`;
     $('#s-device').textContent = sess.name;
   } else {
     $('#s-device').textContent = '-';
@@ -189,51 +417,305 @@ async function copyText(text, what) {
 }
 $('#copy-address').onclick = () => copyText(computerAddress(state.server?.urls?.tunnel), 'Computer address');
 $('#copy-link').onclick = () => copyText(chromebookLink(state.server || {}), 'Chromebook link');
+$('#copy-code').onclick = () => copyText(state.server?.room?.code || '', 'Room code');
 
-// ------------------------------------------------------------ room actions
+// ----------------------------------------------------------------- modals
+function openModal(sel, focusSel) {
+  const m = $(sel);
+  formError(m, '');
+  m.hidden = false;
+  setTimeout(() => $(focusSel, m)?.focus(), 50);
+}
+function closeModal(sel) { $(sel).hidden = true; }
+for (const m of document.querySelectorAll('.modal-backdrop')) {
+  if (m.id === 'request-modal') continue;
+  m.addEventListener('click', (e) => {
+    if (e.target === m || e.target.closest('[data-close]')) m.hidden = true;
+  });
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  for (const m of document.querySelectorAll('.modal-backdrop:not([hidden])')) if (m.id !== 'request-modal') m.hidden = true;
+});
+
+// ------------------------------------------------------- mail settings form
+function mountMailFields(container) {
+  container.replaceChildren($('#tpl-mail').content.cloneNode(true));
+  const f = (name) => container.querySelector(`[data-f="${name}"]`);
+  const custom = f('custom');
+  const sync = () => {
+    container.querySelector('[data-part="gmail"]').hidden = custom.checked;
+    container.querySelector('[data-part="smtp"]').hidden = !custom.checked;
+  };
+  custom.addEventListener('change', sync);
+  f('security').addEventListener('change', () => {
+    const port = { tls: '465', starttls: '587' }[f('security').value];
+    if (port && ['', '465', '587'].includes(f('port').value)) f('port').value = port;
+  });
+  sync();
+  return {
+    read() {
+      if (!custom.checked) return { provider: 'gmail', user: f('user').value.trim(), pass: f('pass').value };
+      return {
+        provider: 'smtp', host: f('host').value.trim(), port: f('port').value, security: f('security').value,
+        user: f('suser').value.trim(), pass: f('spass').value, from: f('from').value.trim(),
+      };
+    },
+    fill(m) {
+      custom.checked = m?.provider === 'smtp';
+      container.querySelector('details').open = custom.checked;
+      if (m?.provider === 'smtp') {
+        f('host').value = m.host || '';
+        f('port').value = m.port || 465;
+        f('security').value = m.security || 'tls';
+        f('suser').value = m.user || '';
+        f('from').value = m.from || '';
+      } else {
+        f('user').value = m?.user || '';
+      }
+      f('pass').value = f('spass').value = '';
+      sync();
+    },
+    // The input for a field name the server reports ("mail-pass" -> pass).
+    field(name) {
+      const map = custom.checked
+        ? { user: 'suser', pass: 'spass', host: 'host', port: 'port', from: 'from', security: 'security' }
+        : { user: 'user', pass: 'pass' };
+      return map[name] ? f(map[name]) : null;
+    },
+  };
+}
+const setupMail = mountMailFields($('#setup-mail'));
+const settingsMail = mountMailFields($('#mail-fields'));
+
+function fieldInput(form, field, extra = {}) {
+  if (!field) return null;
+  if (field.startsWith('mail-')) return (form.id === 'setup-form' ? setupMail : settingsMail).field(field.slice(5));
+  return extra[field] ? $(extra[field]) : null;
+}
+
+// ---------------------------------------------------------- account actions
 $('#setup-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const p1 = $('#password').value;
-  const p2 = $('#password2').value;
-  if (p1 || !state.server?.hasPresetPassword) {
-    if (p1.length < 6) return alertBox('Password must be at least 6 characters.');
-    if (p1 !== p2) return alertBox('Passwords do not match.');
+  const form = e.currentTarget;
+  const min = state.server?.minPassword || 8;
+  const email = $('#acct-email').value.trim();
+  const p1 = $('#acct-password').value;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return formError(form, 'Enter a valid email address.', $('#acct-email'));
+  if (p1.length < min) return formError(form, `Use at least ${min} characters for the password.`, $('#acct-password'));
+  if (p1 !== $('#acct-password2').value) return formError(form, 'The two passwords are different.', $('#acct-password2'));
+  const mail = setupMail.read();
+  if (mail.provider === 'gmail' && !mail.pass.trim()) {
+    return formError(form, 'Paste your Gmail app password (the steps are above).', setupMail.field('pass'));
   }
-  send({ type: 'create-room', password: p1, hostName: $('#host-name').value });
-  $('#password').value = $('#password2').value = '';
+  formError(form, '');
+  hold('create', $('#setup-submit'));
+  send({ type: 'account-create', email, password: p1, computerName: $('#host-name').value, mail });
 });
-$('#copy-code').onclick = async () => {
-  try { await navigator.clipboard.writeText(state.server.room.code); toast('Room code copied'); } catch { toast('Copy failed'); }
+
+ui.code = codeBoxes($('#verify-code'), {
+  onComplete: () => {
+    if (state.server?.accountChallenge?.purpose === 'verify') submitCode();
+    else if (!$('#reset-password').value) $('#reset-password').focus();
+  },
+});
+
+function submitCode() {
+  const form = $('#verify-form');
+  const ch = state.server?.accountChallenge;
+  if (!ch || ui.busy.has('code')) return;
+  const code = ui.code.value();
+  if (code.length !== 6) return formError(form, 'Enter all 6 digits from the email.');
+  const msg = { type: 'account-code', code };
+  if (ch.purpose === 'reset') {
+    const min = state.server.minPassword || 8;
+    const a = $('#reset-password').value;
+    if (a.length < min) return formError(form, `Use at least ${min} characters for the new password.`, $('#reset-password'));
+    if (a !== $('#reset-password2').value) return formError(form, 'The two passwords are different.', $('#reset-password2'));
+    msg.newPassword = a;
+  }
+  formError(form, '');
+  hold('code', $('#verify-submit'));
+  send(msg);
+}
+$('#verify-form').addEventListener('submit', (e) => { e.preventDefault(); submitCode(); });
+$('#verify-resend').onclick = () => {
+  hold('resend', $('#verify-resend'));
+  send({ type: 'account-resend' });
 };
-$('#new-code').onclick = () => send({ type: 'new-code' });
-$('#close-room').onclick = () => { if (confirm('Close the room? Connected devices will be disconnected.')) send({ type: 'close-room' }); };
-$('#change-password').onclick = () => { $('#password-modal').hidden = false; $('#np1').focus(); };
-$('#np-cancel').onclick = () => { $('#password-modal').hidden = true; };
+$('#verify-cancel').onclick = () => send({ type: 'account-cancel' });
+
+function onAccountResult(msg) {
+  const code = ['verify', 'reset', 'code'].includes(msg.op);
+  release(code ? 'code' : msg.op);
+  switch (msg.op) {
+    case 'create': {
+      if (msg.ok) return;
+      const form = $('#setup-form');
+      return formError(form, msg.message, fieldInput(form, msg.field, { email: '#acct-email', password: '#acct-password' }));
+    }
+    case 'verify':
+    case 'reset':
+    case 'code': {
+      if (msg.ok) {
+        ui.code.ok();
+        $('#reset-password').value = $('#reset-password2').value = '';
+        if (msg.op === 'verify') return celebrate("You're all set", 'Your email is verified. Opening your private room…');
+        return celebrate('Password changed', 'Sign in on the Chromebook with your new password. Trusted devices were signed out.');
+      }
+      if (!state.server?.accountChallenge) {
+        // The code expired or was locked: we're back at the start.
+        if (!state.server?.account) return formError($('#setup-form'), msg.message);
+        return alertBox(msg.message);
+      }
+      const form = $('#verify-form');
+      if (msg.field === 'code') ui.code.error();
+      return formError(form, msg.message, msg.field === 'newPassword' ? $('#reset-password') : null);
+    }
+    case 'resend':
+      if (msg.ok) { ui.code.clear(); ui.code.focus(); toast(msg.message); formError($('#verify-form'), ''); }
+      else formError($('#verify-form'), msg.message);
+      return;
+    case 'forgot':
+      if (msg.ok) { closeModal('#password-modal'); toast(msg.message); }
+      else formError($('#password-form'), msg.message);
+      return;
+    case 'password': {
+      if (msg.ok) { closeModal('#password-modal'); return toast(msg.message, 5000); }
+      const form = $('#password-form');
+      return formError(form, msg.message, fieldInput(form, msg.field, { password: '#cp-current', newPassword: '#cp-new' }));
+    }
+    case 'mail': {
+      if (msg.ok) { closeModal('#mail-modal'); return toast(msg.message, 5000); }
+      const form = $('#mail-form');
+      return formError(form, msg.message, fieldInput(form, msg.field, { password: '#mail-current' }));
+    }
+    case 'rename':
+      if (msg.ok) { closeModal('#rename-modal'); return toast(msg.message); }
+      return formError($('#rename-form'), msg.message, $('#rename-input'));
+    case 'delete':
+      if (msg.ok) {
+        closeModal('#delete-modal');
+        ui.roomClosedByUser = false;
+        for (const id of ['#acct-password', '#acct-password2']) $(id).value = '';
+        return toast(msg.message);
+      }
+      return formError($('#delete-form'), msg.message, $('#delete-password'));
+    default:
+  }
+}
+
+$('#btn-change-password').onclick = () => {
+  for (const id of ['#cp-current', '#cp-new', '#cp-new2']) $(id).value = '';
+  openModal('#password-modal', '#cp-current');
+};
 $('#password-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const a = $('#np1').value; const b = $('#np2').value;
-  if (a.length < 6) return toast('Password must be at least 6 characters.');
-  if (a !== b) return toast('Passwords do not match.');
-  send({ type: 'create-room', password: a });
-  $('#np1').value = $('#np2').value = '';
-  $('#password-modal').hidden = true;
-  toast('Password changed');
+  const form = e.currentTarget;
+  const min = state.server?.minPassword || 8;
+  const next = $('#cp-new').value;
+  if (!$('#cp-current').value) return formError(form, 'Enter your current password.', $('#cp-current'));
+  if (next.length < min) return formError(form, `Use at least ${min} characters for the new password.`, $('#cp-new'));
+  if (next !== $('#cp-new2').value) return formError(form, 'The two new passwords are different.', $('#cp-new2'));
+  hold('password', $('#cp-submit'));
+  send({ type: 'account-password', password: $('#cp-current').value, newPassword: next });
 });
+$('#cp-forgot').onclick = () => {
+  hold('forgot', $('#cp-forgot'));
+  send({ type: 'account-forgot' });
+};
+
+$('#btn-mail-settings').onclick = () => {
+  settingsMail.fill(state.server?.account?.mail);
+  $('#mail-current').value = '';
+  openModal('#mail-modal', '[data-f="pass"]');
+};
+$('#mail-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (!$('#mail-current').value) return formError(form, 'Enter your Chicken Remote password.', $('#mail-current'));
+  formError(form, '');
+  hold('mail', $('#mail-submit'));
+  send({ type: 'account-mail', password: $('#mail-current').value, mail: settingsMail.read() });
+});
+
+$('#btn-rename').onclick = () => {
+  $('#rename-input').value = state.server?.account?.computerName || '';
+  openModal('#rename-modal', '#rename-input');
+};
+$('#rename-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  hold('rename', $('#rename-submit'));
+  send({ type: 'account-rename', computerName: $('#rename-input').value });
+});
+
+$('#btn-delete-account').onclick = () => {
+  $('#delete-password').value = '';
+  openModal('#delete-modal', '#delete-password');
+};
+$('#delete-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!$('#delete-password').value) return formError(e.currentTarget, 'Enter your password.', $('#delete-password'));
+  hold('delete', $('#delete-submit'));
+  send({ type: 'account-delete', password: $('#delete-password').value });
+});
+
+$('#device-list').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-remove]');
+  if (btn) send({ type: 'device-remove', id: btn.dataset.remove });
+});
+$('#devices-clear').onclick = () => {
+  if (confirm('Sign out every trusted Chromebook? They will need an email code next time.')) send({ type: 'devices-clear' });
+};
+
+// ------------------------------------------------------------ room actions
+$('#new-code').onclick = () => send({ type: 'new-code' });
+$('#close-room').onclick = () => {
+  if (state.server?.session && !confirm('Close the room? The connected device will be disconnected.')) return;
+  ui.roomClosedByUser = true;
+  send({ type: 'close-room' });
+};
+$('#open-room').onclick = () => {
+  ui.roomClosedByUser = false;
+  send({ type: 'create-room' });
+};
 $('#end-session').onclick = () => send({ type: 'end-session', reason: 'ended-by-host' });
 $('#toggle-input').onclick = () => send({ type: 'set-input-enabled', enabled: !state.server?.inputEnabled });
 $('#allow-input').onchange = (e) => send({ type: 'set-input-enabled', enabled: e.target.checked });
 $('#allow-resume').onchange = (e) => send({ type: 'set-allow-resume', enabled: e.target.checked });
 
 // --------------------------------------------------------- join requests
+// Requests that were already waiting when this panel (re)connected.
+function queuePending(s) {
+  for (const p of s.pending || []) {
+    const known = state.currentRequest?.requestId === p.requestId || state.pendingQueue.some((r) => r.requestId === p.requestId);
+    if (!known && !ui.closedRequests.has(p.requestId)) state.pendingQueue.push(p);
+  }
+  showNextRequest();
+}
+
 function showNextRequest() {
   if (state.currentRequest || !state.pendingQueue.length) return;
   const req = state.pendingQueue.shift();
   state.currentRequest = req;
+  const trusted = req.verifiedBy === 'trusted-device';
   $('#req-name').textContent = req.name;
   $('#req-ip').textContent = req.ip;
+  $('#req-verified').className = `badge ${trusted ? 'info' : 'good'}`;
+  $('#req-verified').textContent = trusted ? 'Trusted device' : '✓ Email code verified';
+  $('#req-how').textContent = trusted
+    ? 'signed in with your password on a trusted Chromebook'
+    : 'signed in with your password and the code from your email';
   $('#req-replace').hidden = !req.replacing;
-  let left = 60;
+  const total = req.timeoutSeconds || 60;
+  let left = total;
   $('#req-countdown').textContent = left;
+  const bar = $('#req-bar');
+  bar.style.transition = 'none';
+  bar.style.transform = 'scaleX(1)';
+  void bar.offsetWidth;
+  bar.style.transition = `transform ${total}s linear`;
+  bar.style.transform = 'scaleX(0)';
   state.requestTimer = setInterval(() => {
     left--;
     $('#req-countdown').textContent = Math.max(0, left);
@@ -241,17 +723,18 @@ function showNextRequest() {
   }, 1000);
   $('#request-modal').hidden = false;
   $('#req-approve').focus();
-  try { new Notification('Chicken Remote', { body: `${req.name} wants to control this computer` }); } catch { /* optional */ }
+  try { new Notification('Chicken Remote', { body: `${req.name} wants to control this laptop` }); } catch { /* optional */ }
 }
 function closeRequest() {
   clearInterval(state.requestTimer);
+  if (state.currentRequest) ui.closedRequests.add(state.currentRequest.requestId);
   state.currentRequest = null;
   $('#request-modal').hidden = true;
   showNextRequest();
 }
 $('#req-deny').onclick = () => {
   const req = state.currentRequest;
-  if (req) { send({ type: 'deny', requestId: req.requestId }); log(`Denied ${req.name}`); }
+  if (req) send({ type: 'deny', requestId: req.requestId });
   closeRequest();
 };
 $('#req-approve').onclick = async () => {
@@ -264,7 +747,6 @@ $('#req-approve').onclick = async () => {
     return closeRequest();
   }
   send({ type: 'approve', requestId: req.requestId });
-  log(`Approved ${req.name}`);
   closeRequest();
 };
 if ('Notification' in window && Notification.permission === 'default') {
@@ -310,7 +792,7 @@ async function startCapture() {
     if (state.sessionId) startPeer();
     return true;
   } catch (err) {
-    log(`Screen capture failed: ${err.name || err.message}`);
+    log(`Screen capture failed: ${err.name || err.message}`, 'bad');
     return false;
   }
 }
@@ -410,7 +892,7 @@ function startPeer() {
   state.channels = createChannels(pc);
   for (const ch of Object.values(state.channels)) ch.onmessage = (e) => onChannelMessage(e.data);
   state.channels.reliable.onopen = () => {
-    log('Input channel open');
+    log('Keyboard & mouse channel open');
     sendCtrl({ type: 'host-info', hostName: state.server?.room?.hostName, capture: vTrack.getSettings() });
   };
 
@@ -423,7 +905,8 @@ function startPeer() {
   };
   pc.onconnectionstatechange = () => {
     if (state.pc !== pc) return;
-    log(`Peer connection: ${pc.connectionState}`);
+    const level = { connected: 'good', failed: 'bad', disconnected: 'warn' }[pc.connectionState];
+    if (level) log(`Stream connection ${pc.connectionState}`, level);
     if (pc.connectionState === 'connected') {
       clearTimeout(state.restartTimer);
       state.connectedAt = Date.now();
@@ -522,7 +1005,20 @@ function setQuality(q) {
   applyTier();
 }
 
-async function applyTier() {
+// Quality changes can arrive in quick bursts (one message per setting). Only one
+// setParameters() may run at a time, or an older call can fail, fall back and
+// overwrite newer settings; so queue them and always apply the latest tier.
+let tierApplying = null;
+let tierAgain = false;
+function applyTier() {
+  if (tierApplying) { tierAgain = true; return tierApplying; }
+  tierApplying = (async () => {
+    do { tierAgain = false; await applyTierNow(); } while (tierAgain);
+  })().finally(() => { tierApplying = null; });
+  return tierApplying;
+}
+
+async function applyTierNow() {
   const sender = state.videoSender;
   const vTrack = state.stream?.getVideoTracks()[0];
   const tier = state.ladder[state.tier];
@@ -611,7 +1107,7 @@ async function statsTick() {
   );
   state.tier = ctl.tier; state.goodTicks = ctl.good; state.badTicks = ctl.bad;
   if (ctl.decision === 'down') {
-    log(`Network/CPU pressure (loss ${((remoteIn?.fractionLost ?? 0) * 100).toFixed(1)}%, limited by ${out.qualityLimitationReason}): lowering quality`);
+    log(`Network/CPU pressure (loss ${((remoteIn?.fractionLost ?? 0) * 100).toFixed(1)}%, limited by ${out.qualityLimitationReason}): lowering quality`, 'warn');
     applyTier();
   } else if (ctl.decision === 'up') {
     log('Network looks healthy: raising quality');
@@ -623,4 +1119,6 @@ async function statsTick() {
 probeHardware('host').then((r) => {
   $('#hw-enc').textContent = !r.webcodecs ? 'WebCodecs unavailable' : r.h264 ? 'Available' : 'Not detected (software)';
 });
+spotlight();
+renderActivity();
 connect();

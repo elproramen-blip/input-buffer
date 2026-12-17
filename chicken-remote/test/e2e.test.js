@@ -8,9 +8,17 @@ const path = require('path');
 const { chromium } = require('playwright');
 const { start } = require('../server/index');
 const { DryRunBackend } = require('../server/backends/dryrun');
+const { AccountStore } = require('../server/account');
+const { OWNER, fakeMailer, startFakeSmtp, tempDataDir, accountStore } = require('./helpers');
 
 const SHOTS = process.env.SHOT_DIR || '';
 const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`) }); };
+
+// Types an emailed code into the six code boxes.
+async function typeCode(page, boxes, code) {
+  await page.click(`${boxes} input:first-child`);
+  await page.keyboard.type(code);
+}
 
 async function waitFor(fn, { timeout = 15000, interval = 100, message = 'condition' } = {}) {
   const end = Date.now() + timeout;
@@ -22,11 +30,13 @@ async function waitFor(fn, { timeout = 15000, interval = 100, message = 'conditi
   }
 }
 
-test('host streams to client; input, quality and reconnect work end to end', { timeout: 120000 }, async () => {
+test('account + email code sign-in, streaming, input, quality and reconnect end to end', { timeout: 150000 }, async () => {
   const backend = new DryRunBackend();
+  // A real SMTP conversation: the host panel is set up to send through this local server.
+  const smtp = await startFakeSmtp();
   const app = start({
     publicPort: 0, hostPort: 0, publicBind: '127.0.0.1', openBrowser: false, tunnel: 'off',
-    hostPassword: '', backend, log: () => {}, stunUrls: [],
+    backend, log: () => {}, stunUrls: [], accounts: new AccountStore({ dir: tempDataDir() }),
   });
   const { publicPort, hostPort } = await app.ready;
   const browser = await chromium.launch({
@@ -43,41 +53,89 @@ test('host streams to client; input, quality and reconnect work end to end', { t
       p.on('console', (m) => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()}`); });
     }
 
-    // ---- host creates a room
+    // ---- first run: create the account and verify the email
     await host.goto(`http://localhost:${hostPort}/?testpattern`);
     await host.waitForSelector('#setup-form:not([hidden])');
-    await host.fill('#password', 'chicken123');
-    await host.fill('#password2', 'chicken123');
-    await host.click('#setup-form button[type=submit]');
+    await host.fill('#host-name', OWNER.computerName);
+    await host.fill('#acct-email', OWNER.email);
+    await host.fill('#acct-password', OWNER.password);
+    await host.fill('#acct-password2', 'something-else');
+    await host.click('#setup-submit');
+    assert.match(await host.textContent('#setup-error'), /different/);
+    await host.fill('#acct-password2', OWNER.password);
+    await host.click('#setup-submit');
+    assert.match(await host.textContent('#setup-error'), /app password/, 'Gmail needs an app password');
+    await host.click('#setup-mail details summary');
+    await host.check('#setup-mail [data-f=custom]');
+    await host.fill('#setup-mail [data-f=host]', '127.0.0.1');
+    await host.fill('#setup-mail [data-f=port]', String(smtp.port));
+    await host.selectOption('#setup-mail [data-f=security]', 'none');
+    await host.fill('#setup-mail [data-f=from]', 'chicken@test.local');
+    await shot(host, 'host-setup');
+    await host.click('#setup-submit');
+    await host.waitForSelector('#verify-form:not([hidden])');
+    const verifyMail = await smtp.next();
+    assert.deepEqual(verifyMail.to, [OWNER.email]);
+    assert.match(verifyMail.subject, /verification code/i);
+    assert.match(await host.textContent('#verify-email'), /^ow•+@gmail\.com$/);
+    await shot(host, 'host-verify');
+    await typeCode(host, '#verify-code', verifyMail.code === '000000' ? '111111' : '000000');
+    await host.waitForSelector('#verify-error:not(:empty)');
+    assert.match(await host.textContent('#verify-error'), /isn't right/);
+    await typeCode(host, '#verify-code', verifyMail.code);
+    await host.waitForSelector('#setup-done:not([hidden])');
     await host.waitForSelector('#room-view:not([hidden])');
+    assert.equal(app.accounts.email, OWNER.email, 'account saved');
     const code = (await host.textContent('#room-code')).trim();
     assert.match(code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
     await shot(host, 'host-room');
 
-    // ---- client dashboard + wrong password
+    // ---- client dashboard + wrong password (no email is sent)
     await client.goto(`http://127.0.0.1:${publicPort}/`);
     await client.waitForFunction(() => document.querySelector('#st-server').textContent === 'Online');
     await shot(client, 'client-dashboard');
     await client.click('#btn-join');
     await client.fill('#j-code', code.replace('-', '').toLowerCase());
     assert.equal(await client.inputValue('#j-code'), code, 'code auto-formats');
+    await client.fill('#j-email', OWNER.email);
     await client.fill('#j-password', 'wrong-password');
-    await client.click('#join-form button[type=submit]');
+    await client.click('#j-submit');
     await client.waitForSelector('#join-error .alert');
     assert.match(await client.textContent('#join-error'), /incorrect/);
+    assert.equal(smtp.messages.length, 1, 'no code for a wrong password');
 
-    // ---- correct password -> waits for approval
-    await client.fill('#j-password', 'chicken123');
+    // ---- right password -> code emailed -> wrong code -> right code -> waits for approval
+    await client.fill('#j-password', OWNER.password);
     await client.fill('#j-name', 'Test Chromebook');
-    await client.click('#join-form button[type=submit]');
+    await client.click('#j-submit');
+    await client.waitForSelector('#view-code:not([hidden])');
+    const signInMail = await smtp.next();
+    assert.match(signInMail.subject, /sign-in code/i);
+    assert.match(signInMail.text, /Test Chromebook/);
+    await client.waitForSelector('#code-sending', { state: 'hidden' });
+    assert.match(await client.textContent('#code-email'), /^ow•+@gmail\.com$/);
+    await shot(client, 'client-code');
+    await typeCode(client, '#code-boxes', signInMail.code === '000000' ? '111111' : '000000');
+    await client.waitForSelector('#code-error:not(:empty)');
+    assert.match(await client.textContent('#code-error'), /4 tries left/);
+    await client.check('#code-remember');
+    await typeCode(client, '#code-boxes', signInMail.code);
     await client.waitForFunction(() => /approve/.test(document.querySelector('#connecting-title').textContent));
+    assert.match(await client.textContent('#connecting-steps'), /Email code verified/);
+    await shot(client, 'client-waiting');
 
     // ---- host approves (starts capture in the same click)
     await host.waitForSelector('#request-modal:not([hidden])');
     assert.equal(await host.textContent('#req-name'), 'Test Chromebook');
+    assert.match(await host.textContent('#req-verified'), /Email code verified/);
     await shot(host, 'host-request');
     await host.click('#req-approve');
     await host.waitForSelector('#control-banner:not([hidden])');
+
+    // ---- "Remember this Chromebook" stored a trusted-device token on both sides
+    await client.waitForFunction(() => Object.keys(JSON.parse(localStorage.getItem('cr.trust') || '{}')).length === 1);
+    assert.deepEqual(app.accounts.publicInfo().devices.map((d) => d.name), ['Test Chromebook']);
+    await host.waitForSelector('#device-list .device-row');
 
     // ---- video arrives and keeps playing
     await client.waitForFunction(() => {
@@ -96,7 +154,6 @@ test('host streams to client; input, quality and reconnect work end to end', { t
     await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); });
     await shot(client, 'client-stream');
     await shot(host, 'host-active');
-
     // ---- keyboard
     await client.focus('#video');
     await client.keyboard.down('w');
@@ -176,14 +233,16 @@ test('host streams to client; input, quality and reconnect work end to end', { t
   } finally {
     await browser.close();
     await app.stop();
+    await smtp.close();
   }
 });
 
-test('host restart: client keeps retrying, host re-approves, stream resumes; responsive layout', { timeout: 120000 }, async () => {
+test('host restart: a remembered Chromebook signs in again without a code; responsive layout', { timeout: 120000 }, async () => {
   const backend = new DryRunBackend();
+  const mailer = fakeMailer();
   const app = start({
     publicPort: 0, hostPort: 0, publicBind: '127.0.0.1', openBrowser: false, tunnel: 'off',
-    hostPassword: 'preset-pass', backend, log: () => {}, stunUrls: [],
+    backend, log: () => {}, stunUrls: [], accounts: await accountStore(), mailer,
   });
   const { publicPort, hostPort } = await app.ready;
   const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
@@ -195,9 +254,8 @@ test('host restart: client keeps retrying, host re-approves, stream resumes; res
     const client = await clientCtx.newPage();
     for (const [n, p] of [['host', host], ['client', client]]) p.on('pageerror', (e) => errors.push(`${n}: ${e.message}`));
 
+    // The account already exists, so the room opens by itself.
     await host.goto(`http://localhost:${hostPort}/?testpattern`);
-    await host.waitForSelector('#preset-note:not([hidden])');
-    await host.click('#setup-form button[type=submit]'); // uses HOST_PASSWORD from config
     await host.waitForSelector('#room-view:not([hidden])');
     const code = (await host.textContent('#room-code')).trim();
 
@@ -208,10 +266,15 @@ test('host restart: client keeps retrying, host re-approves, stream resumes; res
     await client.goto(`http://127.0.0.1:${publicPort}/`);
     await client.click('#btn-join');
     await client.fill('#j-code', code);
-    await client.fill('#j-password', 'preset-pass');
-    await client.click('#join-form button[type=submit]');
+    await client.fill('#j-email', OWNER.email.toUpperCase());
+    await client.fill('#j-password', OWNER.password);
+    await client.click('#j-submit');
+    await client.waitForSelector('#view-code:not([hidden])');
+    await client.check('#code-remember');
+    await typeCode(client, '#code-boxes', (await mailer.next()).code);
     await approveNext();
     await client.waitForFunction(() => window.__client.pc?.connectionState === 'connected', null, { timeout: 20000 });
+    const emailsSent = mailer.sent.length;
 
     // Settings panel screenshot
     await client.evaluate(() => document.querySelector('#hud-settings').click());
@@ -225,14 +288,22 @@ test('host restart: client keeps retrying, host re-approves, stream resumes; res
       /Host went offline/.test(document.querySelector('#connecting-title').textContent), null, { timeout: 10000 });
     await shot(client, 'client-host-offline');
 
-    // Host comes back; client's automatic re-join shows up as a new request
+    // Host comes back; the client's automatic sign-in uses its trusted-device token (no email code)
     await host.goto(`http://localhost:${hostPort}/?testpattern`);
     await host.waitForSelector('#room-view:not([hidden])');
     assert.equal((await host.textContent('#room-code')).trim(), code, 'room survives host panel reload');
-    await approveNext();
+    await host.waitForSelector('#request-modal:not([hidden])', { timeout: 15000 });
+    assert.match(await host.textContent('#req-verified'), /Trusted device/);
+    await host.click('#req-approve');
     await client.waitForFunction(() => window.__client.pc?.connectionState === 'connected' &&
       document.querySelector('#video').videoWidth > 0, null, { timeout: 20000 });
     assert.equal(await client.isHidden('#reconnect'), true);
+    assert.equal(mailer.sent.length, emailsSent, 'no email code for a trusted device');
+
+    // Removing the device on the laptop means the next sign-in needs a code again
+    await host.click('#device-list [data-remove]');
+    await host.waitForSelector('#devices-empty:not([hidden])');
+    assert.equal(app.accounts.publicInfo().devices.length, 0);
 
     // Responsive: small screen dashboard
     await client.evaluate(() => document.querySelector('#hud-disconnect').click());
@@ -242,6 +313,14 @@ test('host restart: client keeps retrying, host re-approves, stream resumes; res
     assert.equal(overflow, false, 'no horizontal scrolling on a phone-sized screen');
     await client.click('#btn-join');
     await shot(client, 'client-mobile-join');
+    assert.equal(await client.inputValue('#j-email'), OWNER.email.toUpperCase(), 'email remembered');
+    await client.fill('#j-code', code);
+    await client.fill('#j-password', OWNER.password);
+    await client.click('#j-submit');
+    await client.waitForSelector('#view-code:not([hidden])');
+    assert.equal(mailer.sent.length, emailsSent + 1, 'a removed device gets an email code again');
+    await client.click('#code-cancel');
+    await client.waitForSelector('#view-dashboard:not([hidden])');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -276,7 +355,7 @@ function selfSignedCert() {
 // Mimics GitHub Pages: docs/ served under /input-buffer/.
 function pagesServer(tls, port, addr) {
   const docs = path.resolve(__dirname, '..', '..', 'docs');
-  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.png': 'image/png' };
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.jpg': 'image/jpeg', '.png': 'image/png', '.woff2': 'font/woff2' };
   const server = https.createServer({ cert: fs.readFileSync(tls.cert), key: fs.readFileSync(tls.key) }, (req, res) => {
     let p = decodeURIComponent(new URL(req.url, 'https://x').pathname);
     if (p === '/input-buffer') { res.writeHead(301, { Location: '/input-buffer/' }); return res.end(); }
@@ -308,10 +387,12 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
   let tls;
   try { tls = selfSignedCert(); } catch { return t.skip('openssl not available'); }
   const backend = new DryRunBackend();
+  const mailer = fakeMailer();
   // The "tunnel" side: the real public server with TLS on 443.
   const app = start({
     publicPort: 443, hostPort: 0, publicBind: '127.0.0.1', openBrowser: false, tunnel: 'off',
-    hostPassword: '', backend, log: () => {}, stunUrls: [], tlsCert: tls.cert, tlsKey: tls.key,
+    backend, log: () => {}, stunUrls: [], tlsCert: tls.cert, tlsKey: tls.key,
+    accounts: await accountStore(), mailer,
   });
   let pages, pagesAddr, pagesPort;
   try {
@@ -350,12 +431,11 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
 
     // ---- laptop: room + computer address + Chromebook link
     await host.goto(`http://localhost:${app.config.hostPort}/?testpattern`);
-    await host.waitForSelector('#setup-form:not([hidden])');
-    await host.fill('#host-name', 'Acer Nitro V 15');
-    await host.fill('#password', 'chicken123');
-    await host.fill('#password2', 'chicken123');
-    await host.click('#setup-form button[type=submit]');
     await host.waitForSelector('#address-block:not([hidden])');
+    await host.click('#btn-rename');
+    await host.fill('#rename-input', 'Acer Nitro V 15');
+    await host.click('#rename-submit');
+    await host.waitForFunction(() => document.querySelector('#room-host-name').textContent === 'Acer Nitro V 15');
     assert.equal(await host.textContent('#computer-address'), TUNNEL_NAME);
     const code = (await host.textContent('#room-code')).trim();
     const link = await host.evaluate(() => window.__host.chromebookLink());
@@ -366,10 +446,20 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     assert.match(await client.title(), /Chicken Remote/);
     const h1Size = await client.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.hero h1')).fontSize));
     assert.ok(h1Size > 30, 'site.css applied');
+    assert.equal(await client.evaluate(() => document.documentElement.classList.contains('js')), true, 'site.js runs under the CSP');
+    await client.evaluate(() => document.getElementById('faq').scrollIntoView());
+    await client.waitForFunction(() => document.querySelector('#faq .sr').classList.contains('in'));
+    assert.equal(await client.evaluate(() => document.fonts.check('700 20px "Space Grotesk"')), true, 'web fonts load');
     if (!SITE_IMG_DIR) {
-      const broken = await client.evaluate(() => [...document.images].filter((i) => !i.complete || i.naturalWidth === 0).map((i) => i.src));
+      const broken = await client.evaluate(async () => {
+        const imgs = [...document.images];
+        for (const i of imgs) i.loading = 'eager';
+        await Promise.all(imgs.map((i) => i.decode().catch(() => {})));
+        return imgs.filter((i) => !i.complete || i.naturalWidth === 0).map((i) => i.src);
+      });
       assert.deepEqual(broken, [], 'all landing images load');
     }
+    await client.evaluate(() => window.scrollTo(0, 0));
     await client.click('.hero a[href="app/"]');
     await client.waitForURL(`${siteBase}app/`);
     await client.waitForSelector('#view-dashboard:not([hidden])');
@@ -379,16 +469,18 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     await client.click('#btn-join');
     await client.fill('#j-server', 'http://192.168.1.20:8080');
     await client.fill('#j-code', code);
-    await client.fill('#j-password', 'chicken123');
-    await client.click('#join-form button[type=submit]');
+    await client.fill('#j-email', OWNER.email);
+    await client.fill('#j-password', OWNER.password);
+    await client.click('#j-submit');
     await client.waitForSelector('#join-error .alert');
     assert.match(await client.textContent('#join-error'), /secure https address/);
 
-    // ---- typing just the tunnel words works
+    // ---- typing just the tunnel words works; the code arrives by email
     await client.fill('#j-server', TUNNEL_NAME);
-    await client.fill('#j-password', 'chicken123');
     await client.fill('#j-name', 'School Chromebook');
-    await client.click('#join-form button[type=submit]');
+    await client.click('#j-submit');
+    await client.waitForSelector('#view-code:not([hidden])', { timeout: 15000 });
+    await typeCode(client, '#code-boxes', (await mailer.next()).code);
     await host.waitForSelector('#request-modal:not([hidden])', { timeout: 15000 });
     assert.equal(await host.textContent('#req-name'), 'School Chromebook');
     await host.click('#req-deny');
@@ -402,8 +494,11 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     assert.equal(await client.inputValue('#j-server'), TUNNEL_NAME);
     assert.equal(await client.inputValue('#j-code'), code);
     assert.equal(new URL(client.url()).hash, '', 'room code removed from the address bar');
-    await client.fill('#j-password', 'chicken123');
-    await client.click('#join-form button[type=submit]');
+    assert.equal(await client.inputValue('#j-email'), OWNER.email, 'email remembered');
+    await client.fill('#j-password', OWNER.password);
+    await client.click('#j-submit');
+    await client.waitForSelector('#view-code:not([hidden])', { timeout: 15000 });
+    await typeCode(client, '#code-boxes', (await mailer.next()).code);
     await host.waitForSelector('#request-modal:not([hidden])', { timeout: 15000 });
     await host.click('#req-approve');
     await client.waitForFunction(() => window.__client.pc?.connectionState === 'connected' &&
@@ -420,6 +515,9 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
       await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); document.querySelector('#click-hint').hidden = true; });
       await jpg(client, 'stream');
       // Host panel: from the "REMOTE CONTROL ACTIVE" banner to the bottom of the room card.
+      // (Renaming the computer scrolled the account card into view.)
+      await host.evaluate(() => window.scrollTo(0, 0));
+      await host.waitForTimeout(300);
       const banner = await host.locator('#control-banner').boundingBox();
       const room = await host.locator('#room-card').boundingBox();
       const top = Math.max(0, banner.y - 18);
@@ -439,6 +537,7 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     assert.match(recentText, /Acer Nitro V 15/);
     assert.match(recentText, new RegExp(TUNNEL_NAME));
     await client.evaluate(() => { document.querySelector('#dash-alerts').replaceChildren(); });
+    if (SITE_IMG_DIR) await client.waitForTimeout(1500); // let the entrance animations finish
     await jpg(client, 'dashboard');
     assert.deepEqual(errors, []);
   } finally {

@@ -35,6 +35,13 @@ function hashPassword(password) {
   return { salt, hash };
 }
 
+function hashPasswordAsync(password) {
+  return new Promise((resolve, reject) => {
+    const salt = crypto.randomBytes(16);
+    crypto.scrypt(String(password), salt, 32, SCRYPT_PARAMS, (err, hash) => (err ? reject(err) : resolve({ salt, hash })));
+  });
+}
+
 function verifyPassword(password, record) {
   if (!record || typeof password !== 'string') return false;
   const hash = crypto.scryptSync(password, record.salt, 32, SCRYPT_PARAMS);
@@ -109,6 +116,7 @@ module.exports = {
   normalizeRoomCode,
   randomToken,
   hashPassword,
+  hashPasswordAsync,
   verifyPassword,
   verifyPasswordAsync,
   tokensEqual,
