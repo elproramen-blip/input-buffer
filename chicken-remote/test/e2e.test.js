@@ -95,6 +95,8 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     await client.waitForFunction(() => document.querySelector('#st-server').textContent === 'Online');
     assert.equal(await client.getAttribute('.bg-fx', 'data-state'), 'running', 'animated background on the dashboard');
     assert.equal(await client.locator('.bg-fx canvas').count(), 1);
+    assert.match(await client.textContent('#view-dashboard'), /Made by Gracco/);
+    assert.match(await host.textContent('body'), /Made by Gracco/);
     await shot(client, 'client-dashboard');
     await client.click('#btn-join');
     await client.fill('#j-code', code.replace('-', '').toLowerCase());
@@ -462,6 +464,7 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     const floorClear = await client.evaluate(() =>
       document.querySelector('.bg-floor').getBoundingClientRect().top >= document.querySelector('.hero .fine').getBoundingClientRect().bottom);
     assert.ok(floorClear, 'the neon floor starts below the hero text');
+    assert.match(await client.textContent('.site-footer'), /Made by Gracco/);
     await client.evaluate(() => document.getElementById('faq').scrollIntoView());
     await client.waitForFunction(() => document.querySelector('#faq .sr').classList.contains('in'));
     assert.equal(await client.evaluate(() => document.fonts.check('700 20px "Space Grotesk"')), true, 'web fonts load');

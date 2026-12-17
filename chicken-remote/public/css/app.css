@@ -467,7 +467,10 @@ body.streaming { overflow: hidden; background: #000; }
 .preview { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; border: 1px solid var(--line); object-fit: contain; display: block; }
 .urls { font: 12.5px var(--mono); word-break: break-all; }
 .urls div { padding: 7px 0; border-bottom: 1px dashed var(--line); }
-footer.note { color: #7a8399; font-size: 12.5px; text-align: center; width: fit-content; max-width: 100%; margin: 34px auto 0; padding: 7px 16px; border-radius: 14px; background: rgba(7, 8, 13, .78); border: 1px solid rgba(150, 165, 210, .08); }
+.made-by { margin: 14px 0 0; text-align: center; font-size: 13px; color: var(--faint); }
+.made-by b { font-family: var(--display); font-weight: 700; letter-spacing: .2px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+footer.note .made-by { display: block; margin: 5px 0 0; font-size: 12.5px; color: var(--muted); }
+footer.note { color: #7a8399; font-size: 12.5px; text-align: center; width: fit-content; max-width: 100%; margin: 22px auto 0; padding: 7px 16px; border-radius: 14px; background: rgba(7, 8, 13, .78); border: 1px solid rgba(150, 165, 210, .08); }
 
 .activity { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; }
 .activity li { display: grid; grid-template-columns: 24px 1fr auto; gap: 10px; align-items: start; padding: 9px 2px; border-bottom: 1px solid rgba(150, 165, 210, .07); font-size: 13px; line-height: 1.45; animation: rise .35s var(--ease) both; }

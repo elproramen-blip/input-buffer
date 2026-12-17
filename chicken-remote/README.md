@@ -1,5 +1,7 @@
 # 🐔 Chicken Remote
 
+Made by **Gracco**.
+
 Play the games on your Windows gaming laptop from a Chromebook, using nothing but Google Chrome on the Chromebook.
 
 - **Host** = your Acer Nitro V 15 (Windows 10/11). It captures the screen, streams it and receives your keyboard and mouse.
