@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0c12">
+  <title>Chicken Remote</title>
+  <link rel="icon" href="/img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="module" src="/js/client.js"></script>
+</head>
+<body>
+
+<!-- ============================== DASHBOARD ============================== -->
+<div class="app" id="view-dashboard">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/img/logo.svg" alt="" width="42" height="42">
+      <div>
+        <h1>Chicken <span>Remote</span></h1>
+        <small>Play your PC from any Chrome browser</small>
+      </div>
+    </div>
+    <span class="pill" id="status-pill"><span class="dot pulse warn"></span><span>Connecting to server…</span></span>
+  </header>
+
+  <div id="dash-alerts"></div>
+
+  <div class="grid cols-3">
+    <button class="card tile" id="btn-connect">
+      <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M10 9l3 1.5L10 12z" fill="currentColor"/></svg></div>
+      <strong>Connect to Computer</strong>
+      <span id="connect-sub">Reconnect to your last computer.</span>
+    </button>
+    <button class="card tile secondary" id="btn-create">
+      <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>
+      <strong>Create Room</strong>
+      <span>Turn a computer into a host.</span>
+    </button>
+    <button class="card tile secondary" id="btn-join">
+      <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/></svg></div>
+      <strong>Join Room</strong>
+      <span>Enter a room code and password.</span>
+    </button>
+  </div>
+
+  <div class="grid cols-2" style="margin-top:18px">
+    <section class="card">
+      <h3>Recent connections</h3>
+      <ul class="list" id="recent-list"></ul>
+      <div class="empty" id="recent-empty">No recent connections yet. Join a room to get started.</div>
+    </section>
+    <section class="card">
+      <h3>Connection status</h3>
+      <div class="kv"><span>Signaling server</span><b id="st-server">Connecting…</b></div>
+      <div class="kv"><span>Host computer</span><b id="st-host">-</b></div>
+      <div class="kv"><span>Secure connection (HTTPS)</span><b id="st-https">-</b></div>
+      <div class="kv"><span>WebRTC</span><b id="st-webrtc">-</b></div>
+      <div class="kv"><span>Hardware H.264 decode</span><b id="st-hwdec">…</b></div>
+      <div class="kv"><span>Mouse capture (Pointer Lock)</span><b id="st-lock">-</b></div>
+      <div class="kv"><span>Keyboard capture (Keyboard Lock)</span><b id="st-kblock">-</b></div>
+    </section>
+  </div>
+  <footer class="note">Only connects to computers whose owner approves you. Your password is never stored on this device.</footer>
+</div>
+
+<!-- ============================== CONNECTING ============================= -->
+<div class="app" id="view-connecting" hidden>
+  <div class="center-screen">
+    <div>
+      <div class="spinner"></div>
+      <h2 id="connecting-title">Connecting…</h2>
+      <p id="connecting-sub" style="color:var(--muted)"></p>
+      <button class="btn ghost" id="btn-cancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============================== STREAM ================================ -->
+<div id="view-stream" hidden>
+  <div class="stage game-mode" id="stage">
+    <video id="video" playsinline autoplay tabindex="0"></video>
+  </div>
+  <div class="hud-handle" id="hud-handle"></div>
+  <div class="hud-top" id="hud">
+    <span class="live"><span class="dot bad pulse"></span><span id="hud-host">LIVE</span></span>
+    <button class="hud-btn" id="hud-stats" title="Statistics">Stats</button>
+    <button class="hud-btn" id="hud-settings" title="Quality and controls">Settings</button>
+    <button class="hud-btn" id="hud-mode" title="Mouse mode">Mouse: Game</button>
+    <button class="hud-btn" id="hud-kb" title="Keyboard input">Keyboard: On</button>
+    <button class="hud-btn" id="hud-fullscreen" title="Fullscreen">Fullscreen</button>
+    <button class="hud-btn danger" id="hud-disconnect" title="Disconnect">Disconnect</button>
+  </div>
+
+  <div class="stats-overlay" id="stats-overlay"></div>
+
+  <aside class="side-panel" id="panel" hidden>
+    <h3>Stream quality</h3>
+    <label class="field"><span>Resolution</span><select id="q-res"></select></label>
+    <label class="field"><span>Frame rate</span><select id="q-fps"></select></label>
+    <label class="field"><span>Bitrate</span><select id="q-bitrate"></select></label>
+    <label class="field"><span>Content</span>
+      <select id="q-content"><option value="motion">Gaming (smooth, lowest latency)</option><option value="detail">Desktop / text (sharp)</option></select>
+    </label>
+    <label class="check"><input type="checkbox" id="q-adaptive" checked> Auto-adjust to network speed</label>
+    <hr>
+    <h3>Controls</h3>
+    <label class="field"><span>Mouse mode</span>
+      <select id="c-mode"><option value="game">Game: captured mouse (relative)</option><option value="desktop">Desktop: absolute pointer</option></select>
+    </label>
+    <label class="field"><span>Mouse sensitivity <b id="c-sens-val">1.00×</b></span><input type="range" id="c-sens" min="0.1" max="4" step="0.05" value="1"></label>
+    <label class="check"><input type="checkbox" id="c-raw" checked> Raw mouse input (no acceleration)</label>
+    <label class="field"><span>Volume</span><input type="range" id="c-volume" min="0" max="1" step="0.01" value="1"></label>
+    <label class="check"><input type="checkbox" id="c-stats" checked> Show statistics overlay</label>
+    <hr>
+    <h3>Connection</h3>
+    <div class="kv"><span>Codec</span><b id="i-codec">-</b></div>
+    <div class="kv"><span>Decoder</span><b id="i-decoder">-</b></div>
+    <div class="kv"><span>Host encoder</span><b id="i-encoder">-</b></div>
+    <div class="kv"><span>Route</span><b id="i-route">-</b></div>
+    <div class="kv"><span>Quality tier</span><b id="i-tier">-</b></div>
+    <p style="font-size:12px;color:var(--muted);margin-top:12px;line-height:1.5">
+      <b>Ctrl + Alt + Shift + M</b> opens this menu and frees the mouse. In fullscreen, <b>hold Esc</b> to exit fullscreen; a short press of Esc goes to the game.
+    </p>
+  </aside>
+
+  <div class="click-hint" id="click-hint" hidden><div><b>Click to control</b><br><span style="color:var(--muted);font-size:13px">Your mouse will be captured for gaming. Ctrl + Alt + Shift + M to release.</span></div></div>
+  <div class="reconnect-overlay" id="reconnect" hidden>
+    <div><div class="spinner"></div><h2 id="reconnect-title">Reconnecting…</h2><p id="reconnect-sub" style="color:var(--muted)"></p>
+      <button class="btn ghost" id="btn-reconnect-cancel">Leave</button></div>
+  </div>
+</div>
+
+<!-- ============================== MODALS ================================ -->
+<div class="modal-backdrop" id="join-modal" hidden>
+  <form class="card modal" id="join-form" autocomplete="off">
+    <h2>Join a room</h2>
+    <p>Get the room code and password from the host control panel on your computer.</p>
+    <div id="join-error"></div>
+    <label class="field"><span>Room code</span><input class="code-input" type="text" id="j-code" placeholder="ABCD-EFGH" maxlength="9" required autocapitalize="characters" spellcheck="false"></label>
+    <label class="field"><span>Password</span><input type="password" id="j-password" required maxlength="128" autocomplete="current-password"></label>
+    <label class="field"><span>This device's name</span><input type="text" id="j-name" maxlength="40" placeholder="School Chromebook"></label>
+    <div class="actions">
+      <button type="button" class="btn ghost" id="j-cancel">Cancel</button>
+      <button type="submit" class="btn">Connect</button>
+    </div>
+  </form>
+</div>
+
+<div class="modal-backdrop" id="create-modal" hidden>
+  <div class="card modal">
+    <h2>Create a room on your computer</h2>
+    <p>Rooms are created on the computer you want to control (the <b>host</b>), because only it can share its screen and accept your keyboard and mouse.</p>
+    <ol style="color:var(--muted);font-size:14px;line-height:1.7;padding-left:18px">
+      <li>On the host, start Chicken Remote (<code>start-host.bat</code>).</li>
+      <li>The host panel opens at <code>http://localhost:8081</code>.</li>
+      <li>Set a password and click <b>Create Room</b>.</li>
+      <li>Back here, click <b>Join Room</b> and enter the code.</li>
+    </ol>
+    <div class="actions"><button class="btn" id="create-ok">Got it</button></div>
+  </div>
+</div>
+</body>
+</html>

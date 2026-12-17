@@ -27,7 +27,7 @@ const MIME = {
 };
 
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
     "media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
@@ -59,6 +59,7 @@ function lanUrls(port, secure) {
 }
 
 function staticHandler(root, { allowHost }) {
+  const hostDir = path.join(root, 'host') + path.sep;
   return (req, res) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, SECURITY_HEADERS);
@@ -76,14 +77,16 @@ function staticHandler(root, { allowHost }) {
       res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain' });
       return res.end('ok');
     }
-    if (!allowHost && urlPath.startsWith('/host/')) {
-      res.writeHead(404, SECURITY_HEADERS);
-      return res.end('Not found');
-    }
     const file = path.normalize(path.join(root, urlPath));
     if (!file.startsWith(root + path.sep)) {
       res.writeHead(403, SECURITY_HEADERS);
       return res.end();
+    }
+    // Check the *resolved* path (case-insensitive for Windows) so encoded
+    // "../" or different casing can't reach the host panel on the public port.
+    if (!allowHost && file.toLowerCase().startsWith(hostDir.toLowerCase())) {
+      res.writeHead(404, SECURITY_HEADERS);
+      return res.end('Not found');
     }
     fs.stat(file, (err, st) => {
       if (err || !st.isFile()) {

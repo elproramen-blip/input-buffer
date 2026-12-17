@@ -165,6 +165,7 @@ class SignalingHub {
       iceServers,
       hasTurn: this.ice.hasTurn(),
       inputBackend: this.input?.backendName || 'none',
+      urls: this.urls ? this.urls() : null,
     });
   }
 

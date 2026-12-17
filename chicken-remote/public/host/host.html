@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chicken Remote · Host</title>
+  <link rel="icon" href="/img/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/app.css">
+  <script type="module" src="/host/host.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <img src="/img/logo.svg" alt="" width="42" height="42">
+      <div>
+        <h1>Chicken <span>Remote</span></h1>
+        <small>Host control panel · this computer</small>
+      </div>
+    </div>
+    <div class="row">
+      <span class="pill" id="input-pill"><span class="dot"></span><span>Input: …</span></span>
+      <span class="pill" id="server-pill"><span class="dot pulse warn"></span><span>Connecting…</span></span>
+    </div>
+  </header>
+
+  <div id="control-banner" class="control-banner" hidden>
+    <span class="dot bad pulse"></span>
+    <div class="spacer">
+      <strong id="banner-title">REMOTE CONTROL ACTIVE</strong>
+      <div class="meta" id="banner-meta"></div>
+    </div>
+    <button class="btn ghost small" id="toggle-input">Pause input</button>
+    <button class="btn danger small" id="end-session">Disconnect</button>
+  </div>
+
+  <div id="alerts"></div>
+
+  <div class="grid cols-2">
+    <!-- Room -->
+    <section class="card" id="room-card">
+      <h3>Room</h3>
+      <form id="setup-form" hidden autocomplete="off">
+        <h2>Create a private room</h2>
+        <p>Your Chromebook needs the room code <em>and</em> this password, and you still approve every connection here.</p>
+        <label class="field"><span>Computer name</span><input type="text" id="host-name" maxlength="40"></label>
+        <label class="field"><span>Access password (min. 6 characters)</span><input type="password" id="password" minlength="6" maxlength="128" autocomplete="new-password"></label>
+        <label class="field"><span>Confirm password</span><input type="password" id="password2" maxlength="128" autocomplete="new-password"></label>
+        <p id="preset-note" class="alert info" hidden>A password is set in <code>.env</code> (HOST_PASSWORD). Leave these empty to use it.</p>
+        <button class="btn block" type="submit">Create Room</button>
+      </form>
+
+      <div id="room-view" hidden>
+        <h2 id="room-host-name"></h2>
+        <p>Enter this code on your Chromebook:</p>
+        <div class="room-code" id="room-code">----·----</div>
+        <div class="row">
+          <button class="btn small" id="copy-code">Copy code</button>
+          <button class="btn ghost small" id="new-code">New code</button>
+          <button class="btn ghost small" id="change-password">Change password</button>
+          <button class="btn ghost small" id="close-room">Close room</button>
+        </div>
+        <hr style="border:0;border-top:1px solid var(--line);margin:18px 0">
+        <h3>Open on the Chromebook</h3>
+        <div class="urls" id="urls"></div>
+        <p id="tunnel-hint" style="margin-top:10px;font-size:13px"></p>
+      </div>
+    </section>
+
+    <!-- Capture -->
+    <section class="card">
+      <h3>Screen capture</h3>
+      <video id="preview" class="preview" muted playsinline autoplay></video>
+      <div class="row" style="margin:12px 0">
+        <button class="btn" id="start-capture">Start screen capture</button>
+        <button class="btn ghost" id="stop-capture" hidden>Stop</button>
+        <span class="spacer"></span>
+        <span class="pill" id="capture-info">Not capturing</span>
+      </div>
+      <p style="font-size:13px">Choose <b>Entire screen</b> and tick <b>Also share system audio</b> to hear the game on the Chromebook. Capture also starts automatically when you approve a device.</p>
+      <div class="kv"><span>Hardware H.264 encoder (WebCodecs probe)</span><b id="hw-enc">…</b></div>
+      <div class="kv"><span>Encoder in use</span><b id="enc-impl">-</b></div>
+    </section>
+  </div>
+
+  <div class="grid cols-3" style="margin-top:18px">
+    <section class="card">
+      <h3>Live stream</h3>
+      <div class="kv"><span>Device</span><b id="s-device">-</b></div>
+      <div class="kv"><span>Sending</span><b id="s-res">-</b></div>
+      <div class="kv"><span>Frame rate</span><b id="s-fps">-</b></div>
+      <div class="kv"><span>Bitrate</span><b id="s-bitrate">-</b></div>
+      <div class="kv"><span>Round trip</span><b id="s-rtt">-</b></div>
+      <div class="kv"><span>Route</span><b id="s-route">-</b></div>
+      <div class="kv"><span>Limited by</span><b id="s-limit">-</b></div>
+      <div class="kv"><span>Quality tier</span><b id="s-tier">-</b></div>
+    </section>
+    <section class="card">
+      <h3>Security</h3>
+      <label class="check"><input type="checkbox" id="allow-input" checked> Allow keyboard &amp; mouse control</label>
+      <label class="check"><input type="checkbox" id="allow-resume" checked> Let an approved device reconnect after a short drop <span id="grace" class="meta"></span></label>
+      <label class="check"><input type="checkbox" id="force-relay"> Force TURN relay (troubleshooting)</label>
+      <p style="font-size:13px;margin-top:10px">Emergency stop: press <b>Ctrl + Alt + Shift + X</b> on this computer's keyboard, or close this tab. A red bar is shown on screen whenever someone has control.</p>
+      <div class="kv"><span>TURN relay configured</span><b id="turn-state">-</b></div>
+    </section>
+    <section class="card">
+      <h3>Activity</h3>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+
+  <footer class="note">Keep this tab open while hosting. Closing it disconnects everyone.</footer>
+</div>
+
+<!-- Join request modal -->
+<div class="modal-backdrop" id="request-modal" hidden>
+  <div class="card modal" role="dialog" aria-modal="true" aria-labelledby="req-title">
+    <h2 id="req-title">Connection request</h2>
+    <p><b id="req-name"></b> from <span class="mono" id="req-ip"></span> knows your room code and password and wants to <b>control this computer</b>.</p>
+    <p id="req-replace" class="alert warn" hidden>Approving will disconnect the device that's connected now.</p>
+    <p style="font-size:13px">Auto-declines in <b id="req-countdown">60</b> s.</p>
+    <div class="actions">
+      <button class="btn ghost" id="req-deny">Deny</button>
+      <button class="btn" id="req-approve">Approve &amp; share screen</button>
+    </div>
+  </div>
+</div>
+
+<!-- Change password modal -->
+<div class="modal-backdrop" id="password-modal" hidden>
+  <form class="card modal" id="password-form" autocomplete="off">
+    <h2>Change password</h2>
+    <label class="field"><span>New password</span><input type="password" id="np1" minlength="6" maxlength="128" autocomplete="new-password"></label>
+    <label class="field"><span>Confirm</span><input type="password" id="np2" maxlength="128" autocomplete="new-password"></label>
+    <div class="actions">
+      <button type="button" class="btn ghost" id="np-cancel">Cancel</button>
+      <button type="submit" class="btn">Save</button>
+    </div>
+  </form>
+</div>
+</body>
+</html>

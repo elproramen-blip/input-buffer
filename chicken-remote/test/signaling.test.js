@@ -70,8 +70,11 @@ test('host panel rejects foreign origins and non-loopback paths', async () => {
     await assert.rejects(connect(ctx.hostUrl, { Origin: 'https://evil.example' }));
     await assert.rejects(connect(ctx.hostUrl));
     // The host page is not served on the public port.
-    const status = await new Promise((resolve) => http.get(`http://127.0.0.1:${ctx.publicPort}/host/host.html`, (r) => resolve(r.statusCode)));
-    assert.equal(status, 404);
+    const get = (p) => new Promise((resolve) => http.get(`http://127.0.0.1:${ctx.publicPort}${p}`, (r) => { r.resume(); resolve(r.statusCode); }));
+    for (const p of ['/host/host.html', '/js%2F..%2Fhost/host.js', '/js/%2e%2e/host/host.js', '/%2e%2e/server/auth.js', '/..%2Fpackage.json']) {
+      assert.ok([403, 404].includes(await get(p)), p);
+    }
+    assert.equal(await get('/js/client.js'), 200);
   } finally { await ctx.app.stop(); }
 });
 
