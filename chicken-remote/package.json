@@ -11,7 +11,7 @@
     "build:site": "node scripts/build-site.js"
   },
   "engines": {
-    "node": ">=18.17"
+    "node": ">=20"
   },
   "dependencies": {
     "ws": "^8.18.0"

@@ -9,8 +9,9 @@ const net = require('net');
 const tls = require('tls');
 const { execFileSync } = require('child_process');
 
+const crypto = require('crypto');
 const { AccountStore } = require('../server/account');
-const { hashPasswordAsync } = require('../server/auth');
+const { srp, makeRecord } = require('../server/srp');
 
 const OWNER = { email: 'owner@gmail.com', password: 'letmein99', computerName: 'Test PC' };
 
@@ -179,10 +180,53 @@ function tempDataDir() {
 }
 
 // An AccountStore in a fresh folder with the OWNER account already verified.
+// Tests use the fewest PBKDF2 rounds the app accepts, to stay quick.
+const TEST_ITERATIONS = 100_000;
+
 async function accountStore(mail = { provider: 'smtp', host: '127.0.0.1', port: 25, security: 'none', user: '', pass: '', from: OWNER.email }) {
-  const store = new AccountStore({ dir: tempDataDir() });
-  store.create({ email: OWNER.email, computerName: OWNER.computerName, password: await hashPasswordAsync(OWNER.password), mail });
+  const store = new AccountStore({ dir: tempDataDir(), iterations: TEST_ITERATIONS });
+  store.create({ email: OWNER.email, computerName: OWNER.computerName, srp: await makeRecord(OWNER.password, { iterations: TEST_ITERATIONS }), mail });
   return store;
 }
 
-module.exports = { OWNER, codeOf, fakeMailer, startFakeSmtp, selfSignedCert, tempDataDir, accountStore };
+// The Chromebook side of the sign-in, as public/js/client.js does it. `send(msg)` sends a
+// message; `receive(types)` resolves with the next message of one of those types.
+async function srpLogin({ send, receive }, { code, email, password, name = 'Chromebook', host }) {
+  const m = await srp();
+  const start = m.clientStart();
+  send({ type: 'join', code, email, name, host, A: m.toB64(start.Abytes) });
+  const challenge = await receive(['auth-challenge', 'auth-failed']);
+  if (challenge.type !== 'auth-challenge') return { failed: challenge };
+  const salt = m.fromB64(challenge.salt);
+  const x = await m.deriveX(password, salt, challenge.iterations);
+  const proofs = await m.clientProofs({ a: start.a, A: start.A, x, B: m.fromB64(challenge.B, m.GROUP.len), salt, email, host });
+  send({ type: 'auth-proof', M1: m.toB64(proofs.M1) });
+  const ok = await receive(['auth-ok', 'auth-failed']);
+  if (ok.type !== 'auth-ok') return { failed: ok, challenge };
+  return { challenge, laptopOk: m.equalBytes(m.fromB64(ok.M2, m.PROOF_BYTES), proofs.M2), M2: proofs.M2, resumeKey: proofs.resumeKey };
+}
+
+// A remembered Chromebook's key pair (the browser makes the same kind with WebCrypto).
+function newDevice() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  return {
+    publicKey: publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+    sign: (bytes) => crypto.sign('sha256', Buffer.from(bytes), { key: privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64'),
+  };
+}
+
+async function deviceSignature(device, M2) {
+  const m = await srp();
+  return device.sign(m.deviceMessage(M2));
+}
+
+// HMAC proof for resuming a session on the connection whose hello carried `nonce`.
+async function resumeProof(resumeKey, nonce, sessionId, host, who = 'client') {
+  const m = await srp();
+  return m.toB64(await m.hmac(resumeKey, m.resumeMessage(who, m.fromB64(nonce, 32), sessionId, host)));
+}
+
+module.exports = {
+  OWNER, TEST_ITERATIONS, codeOf, fakeMailer, startFakeSmtp, selfSignedCert, tempDataDir, accountStore,
+  srpLogin, newDevice, deviceSignature, resumeProof,
+};

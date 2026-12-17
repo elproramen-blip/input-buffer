@@ -7,7 +7,7 @@ const { InputAgent } = require('../server/input');
 const { DryRunBackend } = require('../server/backends/dryrun');
 const { KEYMAP } = require('../server/keymap');
 const { IceProvider } = require('../server/ice');
-const { clientIp } = require('../server/signaling');
+const { clientIp, ipKey } = require('../server/signaling');
 
 test('room codes are 8 chars from the unambiguous alphabet', () => {
   const seen = new Set();
@@ -45,6 +45,37 @@ test('failure limiter locks after max failures and unlocks after the window', ()
   assert.equal(lim.retryAfterMs('ip'), 1000);
   t = 1001;
   assert.equal(lim.isLocked('ip'), false);
+});
+
+test('failure limiter keeps at most maxKeys addresses', () => {
+  let t = 0;
+  const lim = new auth.FailureLimiter({ max: 2, windowMs: 1000, maxKeys: 100, now: () => t });
+  let sweeps = 0;
+  const sweep = lim.sweep.bind(lim);
+  lim.sweep = () => { sweeps++; sweep(); };
+  for (let i = 0; i < 5000; i++) lim.fail(`10.0.${i >> 8}.${i & 255}`);
+  assert.ok(lim.failures.size <= 100, `${lim.failures.size} keys kept`);
+  assert.ok(sweeps <= 500, `${sweeps} sweeps for 4900 extra addresses: a flood must not sweep on every new one`);
+  lim.sweep = sweep;
+  lim.fail('6.6.6.6');
+  lim.fail('6.6.6.6');
+  lim.fail('6.6.6.6');
+  assert.equal(lim.count('6.6.6.6'), 2, 'never more than max per key');
+  assert.equal(lim.isLocked('6.6.6.6'), true);
+  t += 1001;
+  lim.sweep();
+  assert.equal(lim.failures.size, 0, 'expired keys are swept');
+});
+
+test('token bucket: a burst, then a steady rate', () => {
+  let t = 0;
+  const bucket = new auth.TokenBucket({ ratePerSec: 2, burst: 3, now: () => t });
+  assert.deepEqual([bucket.take(), bucket.take(), bucket.take(), bucket.take()], [true, true, true, false]);
+  t += 500;
+  assert.equal(bucket.take(), true);
+  assert.equal(bucket.take(), false);
+  t += 10_000;
+  assert.deepEqual([bucket.take(), bucket.take(), bucket.take(), bucket.take()], [true, true, true, false]);
 });
 
 test('TURN REST credentials are HMAC based and expire in the future', () => {
@@ -94,6 +125,22 @@ test('client IP uses tunnel headers only for loopback connections', () => {
   assert.equal(clientIp(req('127.0.0.1', { 'cf-connecting-ip': '1.2.3.4' }), true), '1.2.3.4');
   assert.equal(clientIp(req('10.0.0.5', { 'cf-connecting-ip': '1.2.3.4' }), true), '10.0.0.5');
   assert.equal(clientIp(req('::ffff:10.0.0.5'), true), '10.0.0.5');
+  assert.equal(clientIp(req('127.0.0.1', { 'cf-connecting-ip': '1.2.3.4' }), false), '127.0.0.1');
+  // X-Forwarded-For: only the last entry (added by the proxy) counts; the rest is up to the device.
+  assert.equal(clientIp(req('127.0.0.1', { 'x-forwarded-for': '9.9.9.9, 8.8.8.8, 5.6.7.8' }), true), '5.6.7.8');
+  // Junk instead of an address is ignored.
+  assert.equal(clientIp(req('127.0.0.1', { 'cf-connecting-ip': 'evil', 'x-forwarded-for': 'also-evil' }), true), '127.0.0.1');
+});
+
+test('rate-limit keys: IPv4 one by one, a whole IPv6 /64 as one', () => {
+  assert.equal(ipKey('1.2.3.4'), '1.2.3.4');
+  assert.equal(ipKey('::ffff:1.2.3.4'), '1.2.3.4');
+  assert.equal(ipKey('2001:db8:aa:bb::1'), '2001:db8:aa:bb::/64');
+  assert.equal(ipKey('2001:db8:aa:bb:1234:5678:9abc:def0'), '2001:db8:aa:bb::/64');
+  assert.equal(ipKey('2001:DB8:AA:BB::FFFF'), '2001:db8:aa:bb::/64');
+  assert.equal(ipKey('2001:db8::5'), '2001:db8:0:0::/64');
+  assert.notEqual(ipKey('2001:db8:aa:bc::1'), ipKey('2001:db8:aa:bb::1'));
+  assert.equal(ipKey('fe80::1%eth0'), 'fe80:0:0:0::/64');
 });
 
 // ---- browser-side pure logic (ES modules)
@@ -224,6 +271,7 @@ test('website: every local link, asset and #anchor in docs/ exists', () => {
 const fs = require('fs');
 const path = require('path');
 const { AccountStore, CodeChallenge, maskEmail } = require('../server/account');
+const { makeRecord, parseDeviceKey, verifyDeviceSignature } = require('../server/srp');
 const { sendMail, normalizeMailSettings, friendlyMailError, buildMessage } = require('../server/mailer');
 const { codeEmail } = require('../server/emails');
 const helpers = require('./helpers');
@@ -257,34 +305,154 @@ test('email codes: 6 digits, single use, 5 tries, expiry and resend wait', () =>
   assert.ok(seen.size > 190);
 });
 
-test('account store: saved without secrets in clear, password check, trusted devices', async () => {
+test('account store: only a verifier on disk, password check, remembered device keys', async () => {
   let now = Date.now();
   const store = await helpers.accountStore();
   const dir = store.dir;
-  const raw = fs.readFileSync(path.join(dir, 'account.json'), 'utf8');
-  assert.ok(!raw.includes(helpers.OWNER.password), 'password is hashed');
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'account.json'), 'utf8'));
+  assert.equal(raw.version, 2);
+  assert.ok(!JSON.stringify(raw).includes(helpers.OWNER.password), 'no password on disk');
+  assert.equal(raw.password, undefined);
+  assert.equal(Buffer.from(raw.srp.verifier, 'base64').length, 256);
   assert.equal(await store.checkPassword(helpers.OWNER.password), true);
-  assert.equal(await store.checkPassword('nope'), false);
+  assert.equal(await store.checkPassword('nope-nope'), false);
   assert.equal(store.emailMatches(' OWNER@Gmail.com '), true);
   assert.equal(maskEmail('owner@gmail.com'), 'ow•••@gmail.com');
   assert.equal(maskEmail('al@x.io'), 'a•••@x.io');
+  // Made-up salts for wrong emails: the same every time for an email, different per email.
+  assert.deepEqual(store.fakeSalt('me@gmail.com'), store.fakeSalt(' ME@gmail.com '));
+  assert.notDeepEqual(store.fakeSalt('me@gmail.com'), store.fakeSalt('you@gmail.com'));
+  assert.equal(store.fakeSalt('me@gmail.com').length, store.srpRecord.salt.length);
 
   const s2 = new AccountStore({ dir, now: () => now });
-  const { token, device } = s2.addDevice('School Chromebook');
-  assert.ok(!fs.readFileSync(path.join(dir, 'account.json'), 'utf8').includes(token), 'only a hash of the token is stored');
-  assert.equal(new AccountStore({ dir, now: () => now }).useDevice(token).id, device.id);
-  assert.equal(s2.useDevice(`${token}x`), null);
-  assert.equal(s2.publicInfo().devices.length, 1);
-  assert.equal(JSON.stringify(s2.publicInfo()).includes('tokenHash'), false);
+  const key = parseDeviceKey(helpers.newDevice().publicKey);
+  const device = s2.addDevice('School Chromebook', key);
+  const reloaded = new AccountStore({ dir, now: () => now });
+  assert.deepEqual(reloaded.findDevice(device.id).publicKey, key);
+  assert.equal(s2.findDevice('nope'), null);
+  assert.equal(JSON.stringify(s2.publicInfo()).includes('publicKey'), false);
   now += 31 * 86_400_000;
-  assert.equal(s2.useDevice(token), null, 'trusted devices expire after 30 days');
+  assert.equal(s2.findDevice(device.id), null, 'remembered devices expire after 30 days');
   assert.equal(s2.publicInfo().devices.length, 0);
-  const again = s2.addDevice('Phone');
-  s2.setPassword(s2.data.password);
-  assert.equal(s2.useDevice(again.token), null, 'a password change signs trusted devices out');
+  const again = s2.addDevice('Phone', key);
+  s2.setPassword(s2.srpRecord);
+  assert.equal(s2.findDevice(again.id), null, 'a password change signs remembered devices out');
   s2.delete();
   assert.equal(fs.existsSync(path.join(dir, 'account.json')), false);
   assert.equal(await s2.checkPassword(helpers.OWNER.password), false);
+});
+
+test('version 1 accounts load, wait for the upgrade, then save as version 2', async () => {
+  const dir = helpers.tempDataDir();
+  const old = await auth.hashPasswordAsync(helpers.OWNER.password);
+  fs.writeFileSync(path.join(dir, 'account.json'), JSON.stringify({
+    version: 1, email: helpers.OWNER.email, computerName: 'Old PC', mail: null, createdAt: 1,
+    password: { salt: old.salt.toString('base64'), hash: old.hash.toString('base64') },
+    devices: [{ id: 'x', name: 'Old token device', tokenHash: 'ab'.repeat(32), createdAt: 1, lastUsedAt: 1, expiresAt: Date.now() + 1e9 }],
+  }));
+  const store = new AccountStore({ dir, iterations: helpers.TEST_ITERATIONS });
+  assert.equal(store.exists, true);
+  assert.equal(store.needsUpgrade, true);
+  assert.equal(store.publicInfo().devices.length, 0, 'old token devices are dropped');
+  assert.equal(await store.checkPassword(helpers.OWNER.password), true, 'the old hash still checks the password');
+  assert.equal(await store.checkPassword('wrong-one'), false);
+  store.upgrade(await makeRecord(helpers.OWNER.password, { iterations: helpers.TEST_ITERATIONS }));
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'account.json'), 'utf8'));
+  assert.equal(raw.version, 2);
+  assert.equal(raw.password, undefined, 'the old hash is gone');
+  const again = new AccountStore({ dir });
+  assert.equal(again.needsUpgrade, false);
+  assert.equal(await again.checkPassword(helpers.OWNER.password), true);
+});
+
+// ---- the password sign-in (SRP-6a) shared by the Chromebook app and the laptop
+const loadSrp = () => import('../public/js/srp.js');
+
+test('SRP math matches the RFC 5054 test vector', async () => {
+  const srp = await loadSrp();
+  const h = (s) => BigInt(`0x${s.replace(/\s+/g, '')}`);
+  const G1024 = srp.makeGroup(`EEAF0AB9 ADB38DD6 9C33F80A FA8FC5E8 60726187 75FF3C0B 9EA2314C 9C256576 D674DF74 96EA81D3 383B4813 D692C6E0 E0D5D8E2 50B98BE4
+    8E495C1D 6089DAD1 5DC7D7B4 6154D6B6 CE8EF4AD 69B15D49 82559B29 7BCF1885 C529F566 660E57EC 68EDBC3C 05726CC0 2FD4CBF4 976EAA9A FD5138FE 8376435B 9FC61D2F C0EB06E3`, 2, 'SHA-1');
+  const V = {
+    s: 'BEB25379 D1A8581E B5A72767 3A2441EE', k: '7556AA04 5AEF2CDD 07ABAF0F 665C3E81 8913186F', x: '94B7555A ABE9127C C58CCF49 93DB6CF8 4D16C124',
+    v: '7E273DE8 696FFC4F 4E337D05 B4B375BE B0DDE156 9E8FA00A 9886D812 9BADA1F1 822223CA 1A605B53 0E379BA4 729FDC59 F105B478 7E5186F5 C671085A 1447B52A 48CF1970 B4FB6F84 00BBF4CE BFBB1681 52E08AB5 EA53D15C 1AFF87B2 B9DA6E04 E058AD51 CC72BFC9 033B564E 26480D78 E955A5E2 9E7AB245 DB2BE315 E2099AFB',
+    a: '60975527 035CF2AD 1989806F 0407210B C81EDC04 E2762A56 AFD529DD DA2D4393', b: 'E487CB59 D31AC550 471E81F0 0F6928E0 1DDA08E9 74A004F4 9E61F5D1 05284D20',
+    A: '61D5E490 F6F1B795 47B0704C 436F523D D0E560F0 C64115BB 72557EC4 4352E890 3211C046 92272D8B 2D1A5358 A2CF1B6E 0BFCF99F 921530EC 8E393561 79EAE45E 42BA92AE ACED8251 71E1E8B9 AF6D9C03 E1327F44 BE087EF0 6530E69F 66615261 EEF54073 CA11CF58 58F0EDFD FE15EFEA B349EF5D 76988A36 72FAC47B 0769447B',
+    B: 'BD0C6151 2C692C0C B6D041FA 01BB152D 4916A1E7 7AF46AE1 05393011 BAF38964 DC46A067 0DD125B9 5A981652 236F99D9 B681CBF8 7837EC99 6C6DA044 53728610 D0C6DDB5 8B318885 D7D82C7F 8DEB75CE 7BD4FBAA 37089E6F 9C6059F3 88838E7A 00030B33 1EB76840 910440B1 B27AAEAE EB4012B7 D7665238 A8E3FB00 4B117B58',
+    u: 'CE38B959 3487DA98 554ED47D 70A7AE5F 462EF019',
+    S: 'B0DC82BA BCF30674 AE450C02 87745E79 90A3381F 63B387AA F271A10D 233861E3 59B48220 F7C4693C 9AE12B0A 6F67809F 0876E2D0 13800D6C 41BB59B6 D5979B5C 00A172B4 A2A5903A 0BDCAF8A 709585EB 2AFAFA8F 3499B200 210DCC1F 10EB3394 3CD67FC8 8A2F39A4 BE5BEC4E C0A3212D C346D7E4 74B29EDE 8A469FFE CA686E5A',
+  };
+  const salt = srp.toBytes(h(V.s), 16);
+  const x = srp.toBigInt(await srp.digest('SHA-1', salt, await srp.digest('SHA-1', 'alice:password123')));
+  assert.equal(x, h(V.x));
+  assert.equal(await srp.computeK(G1024), h(V.k));
+  const v = srp.verifierOf(G1024, x);
+  assert.equal(v, h(V.v));
+  const A = srp.modPow(G1024.g, h(V.a), G1024.N);
+  assert.equal(A, h(V.A));
+  const B = await srp.serverPublic(G1024, v, h(V.b));
+  assert.equal(B, h(V.B));
+  assert.equal(await srp.computeU(G1024, A, B), h(V.u));
+  assert.equal(await srp.clientSecret(G1024, { a: h(V.a), A, B, x }), h(V.S));
+  assert.equal(await srp.serverSecret(G1024, { A, B, b: h(V.b), v }), h(V.S));
+});
+
+test('SRP sign-in: both sides agree only with the right password and the same address', async () => {
+  const srp = await loadSrp();
+  const iterations = srp.MIN_ITERATIONS;
+  const rec = await srp.makeVerifier('correct horse', { iterations });
+  const email = 'owner@gmail.com';
+  const run = async (password, { clientHost = 'pc.trycloudflare.com', serverHost = clientHost } = {}) => {
+    const c = srp.clientStart();
+    const s = await srp.serverStart(rec.verifier);
+    const x = await srp.deriveX(password, rec.salt, iterations);
+    const mine = await srp.clientProofs({ a: c.a, A: c.A, x, B: s.Bbytes, salt: rec.salt, email, host: clientHost });
+    const theirs = await srp.serverProofs({ A: c.Abytes, b: s.b, B: s.B, v: s.v, salt: rec.salt, email: ` ${email.toUpperCase()}`, host: serverHost });
+    return { mine, theirs };
+  };
+  const ok = await run('correct horse');
+  assert.ok(srp.equalBytes(ok.mine.M1, ok.theirs.M1));
+  assert.ok(srp.equalBytes(ok.mine.M2, ok.theirs.M2));
+  assert.ok(srp.equalBytes(ok.mine.resumeKey, ok.theirs.resumeKey));
+  const wrong = await run('wrong horse');
+  assert.ok(!srp.equalBytes(wrong.mine.M1, wrong.theirs.M1));
+  assert.ok(!srp.equalBytes(wrong.mine.M2, wrong.theirs.M2), 'a laptop without the verifier cannot answer');
+  const relayed = await run('correct horse', { clientHost: 'evil.example', serverHost: 'pc.trycloudflare.com' });
+  assert.ok(!srp.equalBytes(relayed.mine.M1, relayed.theirs.M1), 'proofs made for another address do not match');
+  // Unicode passwords are normalized the same way on both sides.
+  const nfc = await srp.makeVerifier('caf\u00e9-pass', { iterations, salt: rec.salt });
+  const nfd = await srp.makeVerifier('cafe\u0301-pass', { iterations, salt: rec.salt });
+  assert.deepEqual(nfc.verifier, nfd.verifier);
+});
+
+test('SRP rejects bad public values and odd password settings', async () => {
+  const srp = await loadSrp();
+  for (const X of [0n, srp.GROUP.N, srp.GROUP.N * 2n, -1n]) assert.throws(() => srp.checkPublic(srp.GROUP, X));
+  const c = srp.clientStart();
+  await assert.rejects(srp.clientProofs({ a: c.a, A: c.A, x: 5n, B: srp.toBytes(0n, srp.GROUP.len), salt: new Uint8Array(16), email: 'a@b.c', host: 'h' }));
+  await assert.rejects(srp.serverProofs({ A: srp.toBytes(srp.GROUP.N - 0n, srp.GROUP.len + 1), b: 1n, B: 2n, v: 3n, salt: new Uint8Array(16), email: 'a@b.c', host: 'h' }));
+  for (const n of [1000, srp.MIN_ITERATIONS - 1, srp.MAX_ITERATIONS + 1, 1.5, '600000']) {
+    await assert.rejects(srp.deriveX('pw', new Uint8Array(16), n), /password settings/);
+  }
+  assert.throws(() => srp.fromB64(srp.toB64(new Uint8Array(31)), 32));
+  assert.throws(() => srp.fromB64('not base64!!'));
+});
+
+test('remembered-device keys: P-256 only, signatures bound to one sign-in', async () => {
+  const srp = await loadSrp();
+  const device = helpers.newDevice();
+  const key = parseDeviceKey(device.publicKey);
+  assert.ok(key);
+  const M2 = srp.randomBytes(32);
+  const sig = Buffer.from(device.sign(srp.deviceMessage(M2)), 'base64');
+  assert.equal(sig.length, 64);
+  assert.equal(verifyDeviceSignature(key, srp.deviceMessage(M2), sig), true);
+  assert.equal(verifyDeviceSignature(key, srp.deviceMessage(srp.randomBytes(32)), sig), false, 'useless for any other sign-in');
+  assert.equal(verifyDeviceSignature(parseDeviceKey(helpers.newDevice().publicKey), srp.deviceMessage(M2), sig), false);
+  const crypto = require('crypto');
+  const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 }).publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const k1 = crypto.generateKeyPairSync('ec', { namedCurve: 'secp256k1' }).publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  for (const bad of [rsa, k1, 'AAAA', '', null, 'x'.repeat(1000)]) assert.equal(parseDeviceKey(bad), null);
 });
 
 test('mail settings: Gmail preset, custom servers, no passwords over plain connections', () => {

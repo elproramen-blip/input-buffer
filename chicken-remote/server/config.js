@@ -36,6 +36,14 @@ function int(v, def) {
   return Number.isFinite(n) ? n : def;
 }
 
+// "my-pc.example.com, https://remote.example.com" -> ['my-pc.example.com', 'remote.example.com']
+function hostList(v) {
+  return String(v || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).map((s) => {
+    if (!s.includes('://')) return s.replace(/\/.*$/, '');
+    try { return new URL(s).host; } catch { return ''; }
+  }).filter(Boolean);
+}
+
 function load() {
   loadDotEnv(process.env.CHICKEN_ENV_FILE || path.join(ROOT, '.env'));
   const env = process.env;
@@ -90,6 +98,13 @@ function load() {
     extraIce,
     // Behind a tunnel every request comes from 127.0.0.1; trust forwarding headers only then.
     trustProxyHeaders: bool(env.TRUST_PROXY_HEADERS, true),
+    // Extra addresses this laptop is reached at (your own domain or a port forward). Sign-ins
+    // made for any address this laptop doesn't know are refused, which stops fake pages that
+    // pass the sign-in on. The LAN addresses, localhost and the quick tunnel are always known.
+    publicHosts: hostList(env.PUBLIC_HOSTS),
+    // Connection limits for the public port.
+    maxSocketsPerIp: int(env.MAX_SOCKETS_PER_IP, 8),
+    maxSockets: int(env.MAX_SOCKETS, 200),
     // Rate limiting
     maxFailsPerIp: int(env.MAX_FAILS_PER_IP, 5),
     failWindowMinutes: int(env.FAIL_WINDOW_MINUTES, 15),
@@ -99,4 +114,4 @@ function load() {
   };
 }
 
-module.exports = { load, loadDotEnv };
+module.exports = { load, loadDotEnv, hostList };

@@ -2,20 +2,29 @@
 // Signaling hub: one host (your laptop), one room, at most one controlling
 // client at a time. Before any WebRTC signaling is forwarded, a device must
 //   1. know the room code,
-//   2. sign in with the laptop owner's account email and password,
-//   3. enter the 6-digit code emailed to that account (trusted devices skip this),
+//   2. prove it knows the account email and password, without sending the password (SRP,
+//      see public/js/srp.js); the laptop proves it knows them too, and both proofs include
+//      the computer address the device connected to,
+//   3. enter the 6-digit code emailed to that account, or sign with the key of a
+//      Chromebook remembered earlier,
 //   4. be approved by a click on the laptop.
 
+const crypto = require('crypto');
+const net = require('net');
+const os = require('os');
 const {
-  generateRoomCode, normalizeRoomCode, randomToken, hashPasswordAsync, tokensEqual, FailureLimiter,
+  generateRoomCode, normalizeRoomCode, randomToken, FailureLimiter, TokenBucket,
 } = require('./auth');
-const { CodeChallenge, maskEmail, MIN_PASSWORD, DEVICE_DAYS } = require('./account');
+const { CodeChallenge, maskEmail, normalizeEmail, MIN_PASSWORD, DEVICE_DAYS } = require('./account');
+const { srp: loadSrp, makeRecord, parseDeviceKey, verifyDeviceSignature, MAX_PASSWORD } = require('./srp');
 const { normalizeMailSettings, friendlyMailError, isEmail } = require('./mailer');
 const { codeEmail, testEmail } = require('./emails');
 
 const OPEN = 1; // WebSocket.OPEN
+const PROTOCOL = 2; // 1 = password sent in "join" (before the secure sign-in)
 const MAX_PENDING = 3;
 const MAX_ACTIVITY = 40;
+const CHALLENGE_MS = 60_000;
 
 function send(ws, msg) {
   if (ws && ws.readyState === OPEN) ws.send(JSON.stringify(msg));
@@ -27,19 +36,46 @@ function cleanName(name, fallback = 'Unnamed device') {
   return s || fallback;
 }
 
+const normalizeHostName = (h) => (typeof h === 'string' ? h.trim().toLowerCase().slice(0, 300) : '');
+const showHost = (h) => String(h || '').replace(/[^a-z0-9.:\-[\]]/gi, '').slice(0, 100) || '(none)';
+
 function isLoopback(addr) {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
+function header(req, name) {
+  const v = req.headers[name];
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+// The device's address. Behind a tunnel every request comes from 127.0.0.1, so then (and only
+// then) the tunnel's headers are used: Cloudflare's CF-Connecting-IP, or the last
+// X-Forwarded-For entry (the one the proxy added; earlier ones are whatever the device sent).
 function clientIp(req, trustProxyHeaders) {
   const remote = req.socket.remoteAddress || 'unknown';
   if (trustProxyHeaders && isLoopback(remote)) {
-    const cf = req.headers['cf-connecting-ip'];
-    if (typeof cf === 'string' && cf) return cf.trim();
-    const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff) return xff.split(',')[0].trim();
+    const cf = header(req, 'cf-connecting-ip');
+    if (net.isIP(cf)) return cf;
+    const last = header(req, 'x-forwarded-for').split(',').map((s) => s.trim()).filter(Boolean).pop();
+    if (last && net.isIP(last)) return last;
   }
-  return remote.replace(/^::ffff:/, '');
+  return remote.replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '');
+}
+
+// Rate-limit key for an address. One home or phone usually gets a whole IPv6 /64, so all of
+// its addresses count as one; IPv4 addresses count one by one.
+function ipKey(ip) {
+  const s = String(ip || '').trim().toLowerCase().split('%')[0];
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
+  if (mapped) return mapped[1];
+  if (!s.includes(':')) return s;
+  const halves = s.split('::');
+  if (halves.length > 2) return s;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const zeros = halves.length === 2 ? Array(Math.max(0, 8 - left.length - right.length)).fill('0') : [];
+  const groups = [...left, ...zeros, ...right].slice(0, 4).map((g) => (parseInt(g, 16) || 0).toString(16));
+  return `${groups.join(':')}::/64`;
 }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -66,6 +102,9 @@ class SignalingHub {
     this.mailLimiter = new FailureLimiter({ max: config.maxCodeEmails || 6, windowMs: 15 * 60_000, now });
     // Wrong sign-in codes from all devices together; pauses code sign-in when reached.
     this.codeLimiter = new FailureLimiter({ max: config.maxWrongCodes || 10, windowMs: 60 * 60_000, now });
+    // Sign-in math for strangers (about 5 ms each) is capped for everyone together, so a flood
+    // can't slow the laptop down; past the cap devices are told to try again in a moment.
+    this.srpBucket = new TokenBucket({ ratePerSec: config.srpPerSecond || 10, burst: config.srpBurst || 20, now });
   }
 
   _newChallenge() {
@@ -86,6 +125,7 @@ class SignalingHub {
       this.hostWs.close(4000, 'replaced');
     }
     this.hostWs = ws;
+    ws.on('error', () => {});
     ws.on('message', (data) => this._safe(() => this._onHostMessage(ws, data)));
     ws.on('close', () => {
       if (this.hostWs !== ws) return;
@@ -164,6 +204,8 @@ class SignalingHub {
         return this._accountRename(msg);
       case 'account-delete':
         return this._accountDelete(msg);
+      case 'account-upgrade':
+        return this._accountUpgrade(msg);
       case 'device-remove': {
         const d = this.accounts.removeDevice(msg.id);
         if (d) this._activity('info', `${d.name} is no longer trusted`);
@@ -245,11 +287,11 @@ class SignalingHub {
     const email = typeof msg.email === 'string' ? msg.email.trim().toLowerCase() : '';
     if (!isEmail(email)) return fail('Enter a valid email address.', 'email');
     const password = typeof msg.password === 'string' ? msg.password : '';
-    if (password.length < MIN_PASSWORD || password.length > 128) return fail(`Use at least ${MIN_PASSWORD} characters for the password.`, 'password');
+    if (password.length < MIN_PASSWORD || password.length > MAX_PASSWORD) return fail(`Use at least ${MIN_PASSWORD} characters for the password.`, 'password');
     const mail = normalizeMailSettings(msg.mail, email);
     if (mail.error) return fail(mail.error, `mail-${mail.field}`);
     const computerName = cleanName(msg.computerName, cleanName(this.config.hostName, 'My PC'));
-    const pending = { email, computerName, password: await hashPasswordAsync(password), mail: mail.settings };
+    const pending = { email, computerName, srp: await this._newRecord(password), mail: mail.settings };
     const sent = await this._emailHostCode('verify', pending);
     if (!sent.ok) return fail(sent.message, sent.field);
     this._accountReply('create', true, `We sent a 6-digit code to ${maskEmail(email)}.`);
@@ -285,10 +327,10 @@ class SignalingHub {
     let record = null;
     if (op === 'reset') {
       const next = typeof msg.newPassword === 'string' ? msg.newPassword : '';
-      if (next.length < MIN_PASSWORD || next.length > 128) {
+      if (next.length < MIN_PASSWORD || next.length > MAX_PASSWORD) {
         return this._accountReply(op, false, `Use at least ${MIN_PASSWORD} characters for the new password.`, { field: 'newPassword' });
       }
-      record = await hashPasswordAsync(next);
+      record = await this._newRecord(next);
     }
     const result = hc.challenge.check(msg.code);
     if (result === 'wrong') {
@@ -344,10 +386,10 @@ class SignalingHub {
   async _accountPassword(msg) {
     if (!(await this._checkHostPassword('password', msg.password))) return;
     const next = typeof msg.newPassword === 'string' ? msg.newPassword : '';
-    if (next.length < MIN_PASSWORD || next.length > 128) {
+    if (next.length < MIN_PASSWORD || next.length > MAX_PASSWORD) {
       return this._accountReply('password', false, `Use at least ${MIN_PASSWORD} characters for the new password.`, { field: 'newPassword' });
     }
-    this.accounts.setPassword(await hashPasswordAsync(next));
+    this.accounts.setPassword(await this._newRecord(next));
     this._activity('good', 'Password changed; trusted devices were signed out');
     this._accountReply('password', true, 'Password changed. Trusted devices were signed out.');
     return this._sendHostState();
@@ -378,6 +420,21 @@ class SignalingHub {
     return this._sendHostState();
   }
 
+  _newRecord(password) {
+    return makeRecord(password, { iterations: this.accounts.iterations });
+  }
+
+  // Accounts made before the secure sign-in: the verifier can only be made from the password.
+  async _accountUpgrade(msg) {
+    if (!this.accounts.exists || !this.accounts.needsUpgrade) return this._accountReply('upgrade', false, 'Your account is already up to date.');
+    if (!(await this._checkHostPassword('upgrade', msg.password))) return;
+    this.accounts.upgrade(await this._newRecord(msg.password));
+    this.log('[account] upgraded to the secure sign-in');
+    this._activity('good', 'Secure sign-in turned on. Remembered Chromebooks need an email code once more.');
+    this._accountReply('upgrade', true, 'Done. Your Chromebook can sign in again.');
+    return this._sendHostState();
+  }
+
   async _accountDelete(msg) {
     if (!(await this._checkHostPassword('delete', msg.password))) return;
     this._closeRoom();
@@ -393,10 +450,23 @@ class SignalingHub {
 
   attachClient(ws, req) {
     const ip = clientIp(req, this.config.trustProxyHeaders);
-    const client = { ws, ip, role: 'none', requestId: null, signIn: null };
+    const hostHeader = normalizeHostName(req.headers.host);
+    const client = {
+      ws, ip, key: ipKey(ip), role: 'none', requestId: null, signIn: null, auth: null, proven: null,
+      // Fresh for every connection: a resume proof made for one connection is useless on another.
+      nonce: crypto.randomBytes(32),
+      // Through the quick tunnel, Cloudflare only delivers requests for this tunnel's own name.
+      proxyHost: this.config.trustProxyHeaders && isLoopback(req.socket.remoteAddress) &&
+        /^[a-z0-9-]+\.trycloudflare\.com$/.test(hostHeader) ? hostHeader : null,
+    };
+    ws.on('error', () => {}); // bad frames close the socket; they must not crash the server
     ws.on('message', (data) => this._safe(() => this._onClientMessage(client, data)));
     ws.on('close', () => this._onClientClose(client));
-    send(ws, { type: 'hello', hostOnline: Boolean(this.hostWs), hasRoom: Boolean(this.room), accountReady: this.accounts.exists });
+    send(ws, {
+      type: 'hello', proto: PROTOCOL, nonce: client.nonce.toString('base64'),
+      hostOnline: Boolean(this.hostWs), hasRoom: Boolean(this.room),
+      accountReady: this.accounts.exists && !this.accounts.needsUpgrade, accountUpgrade: this.accounts.needsUpgrade,
+    });
   }
 
   async _onClientMessage(client, data) {
@@ -405,6 +475,10 @@ class SignalingHub {
     switch (msg.type) {
       case 'join':
         return this._onJoin(client, msg);
+      case 'auth-proof':
+        return this._onAuthProof(client, msg);
+      case 'continue':
+        return this._onContinue(client, msg);
       case 'verify-code':
         return this._onVerifyCode(client, msg);
       case 'resend-code':
@@ -413,7 +487,12 @@ class SignalingHub {
         return this._onResume(client, msg);
       case 'cancel':
         if (client.requestId) this._resolvePending(client.requestId, false, 'cancelled');
-        if (client.role === 'code') { client.role = 'none'; client.signIn = null; }
+        if (['code', 'challenge', 'proven'].includes(client.role)) {
+          client.role = 'none';
+          client.signIn = null;
+          client.auth = null;
+          client.proven = null;
+        }
         return;
       case 'signal':
         if (client.role === 'session' && this.session && this.session.ws === client.ws) {
@@ -428,19 +507,17 @@ class SignalingHub {
     }
   }
 
-  async _checkLocked(client) {
-    if (this.ipLimiter.isLocked(client.ip)) {
-      const retryAfter = Math.ceil(this.ipLimiter.retryAfterMs(client.ip) / 1000);
-      send(client.ws, { type: 'auth-failed', reason: 'locked', retryAfter,
-        message: `Too many failed attempts. Try again in ${plural(Math.ceil(retryAfter / 60), 'minute', 'minutes')}.` });
-      return true;
-    }
-    return false;
+  _checkLocked(client) {
+    if (!this.ipLimiter.isLocked(client.key)) return false;
+    const retryAfter = Math.ceil(this.ipLimiter.retryAfterMs(client.key) / 1000);
+    send(client.ws, { type: 'auth-failed', reason: 'locked', retryAfter,
+      message: `Too many failed attempts. Try again in ${plural(Math.ceil(retryAfter / 60), 'minute', 'minutes')}.` });
+    return true;
   }
 
-  async _authFailed(client, why) {
-    const count = this.ipLimiter.fail(client.ip);
-    this.log(`[auth] failed sign-in from ${client.ip} (${why}), ${count}/${this.config.maxFailsPerIp}`);
+  // The attempt was already counted when it started (see _onJoin).
+  _authFailed(client, why) {
+    this.log(`[auth] failed sign-in from ${client.ip} (${why}), ${this.ipLimiter.count(client.key)}/${this.config.maxFailsPerIp}`);
     if (this.room && why === 'password') {
       this._activity('warn', `Wrong email or password from ${client.ip}`);
       this.room.roomFails++;
@@ -456,33 +533,159 @@ class SignalingHub {
     send(client.ws, { type: 'auth-failed', reason: 'invalid', message: 'Room code, email or password is incorrect.' });
   }
 
+  // Step 1: the device sends its public value A; the laptop answers with the salt, the
+  // PBKDF2 rounds and its public value B. Nothing here tells a stranger whether the room
+  // code or email is right: a wrong email gets a made-up salt that looks the same.
   async _onJoin(client, msg) {
     if (client.role !== 'none') return;
-    if (await this._checkLocked(client)) return;
+    if (this._checkLocked(client)) return;
     if (!this.accounts.exists) {
       return send(client.ws, { type: 'auth-failed', reason: 'no-account',
         message: "This laptop hasn't finished setting up. Create the account in its host panel first." });
     }
-    const code = normalizeRoomCode(msg.code);
-    const roomOk = Boolean(this.room && code && code === this.room.code);
-    const emailOk = this.accounts.emailMatches(msg.email);
+    if (this.accounts.needsUpgrade) {
+      return send(client.ws, { type: 'auth-failed', reason: 'upgrade-needed',
+        message: 'Your laptop needs a one-time security update: open the host panel on the laptop, enter your password there, then sign in again.' });
+    }
+    if (typeof msg.A !== 'string') {
+      // A page from before the secure sign-in (it sends the password itself).
+      return send(client.ws, { type: 'auth-failed', reason: 'update-app',
+        message: 'This page is out of date. Reload it to get the latest Chicken Remote, then sign in again.' });
+    }
+    if (!this.srpBucket.take()) {
+      return send(client.ws, { type: 'auth-failed', reason: 'busy', retryAfter: 3,
+        message: 'Your laptop is busy with other sign-ins right now. Try again in a few seconds.' });
+    }
+    this.ipLimiter.fail(client.key); // counts until the proof checks out
     client.role = 'authenticating';
-    const passwordOk = await this.accounts.checkPassword(msg.password); // always runs: every failure takes as long
-    client.role = 'none';
+    const m = await loadSrp();
+    let A = null;
+    try {
+      A = m.fromB64(msg.A, m.GROUP.len);
+      m.checkPublic(m.GROUP, m.toBigInt(A));
+    } catch {
+      A = null;
+    }
+    if (!A) {
+      client.role = 'none';
+      return this._authFailed(client, 'bad-request');
+    }
+    const email = normalizeEmail(msg.email).slice(0, 254);
+    const emailOk = this.accounts.emailMatches(email);
+    const rec = this.accounts.srpRecord;
+    const salt = emailOk ? rec.salt : this.accounts.fakeSalt(email);
+    const start = await m.serverStart(rec.verifier);
+    if (client.ws.readyState !== OPEN || client.role !== 'authenticating') return;
+    client.role = 'challenge';
+    client.auth = {
+      A, b: start.b, B: start.B, v: start.v, verifier: rec.verifier, salt, email, emailOk,
+      host: normalizeHostName(msg.host), code: normalizeRoomCode(msg.code), name: cleanName(msg.name),
+      expires: this.now() + CHALLENGE_MS,
+    };
+    send(client.ws, { type: 'auth-challenge', salt: m.toB64(salt), iterations: rec.iterations, B: m.toB64(start.Bbytes) });
+  }
+
+  // Step 2: the device's proof M1. If it is right, the laptop sends its own proof M2, which
+  // the device checks before it sends anything else.
+  async _onAuthProof(client, msg) {
+    if (client.role !== 'challenge' || !client.auth) return;
+    const a = client.auth;
+    client.auth = null;
+    client.role = 'authenticating';
+    const m = await loadSrp();
+    let proofs = null;
+    let M1 = null;
+    try {
+      M1 = m.fromB64(msg.M1, m.PROOF_BYTES);
+      proofs = await m.serverProofs({ A: a.A, b: a.b, B: a.B, v: a.v, salt: a.salt, email: a.email, host: a.host });
+    } catch {
+      proofs = null;
+    }
     if (client.ws.readyState !== OPEN) return;
-    if (!roomOk || !emailOk || !passwordOk || !this.room || this.room.code !== code) {
-      return this._authFailed(client, roomOk ? 'password' : 'code');
+    client.role = 'none';
+    if (this.now() > a.expires) {
+      return send(client.ws, { type: 'auth-failed', reason: 'expired', message: 'That took too long. Sign in again.' });
     }
-    this.ipLimiter.reset(client.ip);
-    if (!this.hostWs) return send(client.ws, { type: 'host-offline', message: 'The host computer is offline.' });
-    const name = cleanName(msg.name);
-    const device = msg.deviceToken ? this.accounts.useDevice(msg.deviceToken) : null;
-    if (device) {
-      this._activity('info', `${name} signed in from a trusted device (${client.ip})`);
-      return this._requestApproval(client, { name, verifiedBy: 'trusted-device', remember: false });
+    const rec = this.accounts.srpRecord;
+    const passwordOk = Boolean(proofs && m.equalBytes(M1, proofs.M1) && a.emailOk && rec && rec.verifier.equals(a.verifier));
+    const roomOk = Boolean(this.room && a.code && a.code === this.room.code);
+    if (!passwordOk || !roomOk) return this._authFailed(client, roomOk ? 'password' : 'code');
+    if (!this._hostAllowed(a.host, client)) return this._wrongAddress(client, a.host);
+    this.ipLimiter.reset(client.key);
+    client.role = 'proven';
+    client.proven = { name: a.name, M2: proofs.M2, resumeKey: proofs.resumeKey, host: a.host };
+    send(client.ws, { type: 'auth-ok', M2: m.toB64(proofs.M2) });
+  }
+
+  // Every address this laptop can be reached at. A sign-in made for any other address is a
+  // fake page passing messages on to this laptop, so it is refused even with the right password.
+  _allowedHosts(client) {
+    const hosts = new Set();
+    const port = this.config.publicPort;
+    const add = (h) => { if (h) hosts.add(String(h).trim().toLowerCase()); };
+    const withPort = (name) => {
+      add(`${name}:${port}`);
+      if (port === 80 || port === 443) add(name);
+    };
+    for (const name of ['localhost', '127.0.0.1', '[::1]']) withPort(name);
+    for (const list of Object.values(os.networkInterfaces())) {
+      for (const a of list || []) withPort(a.family === 'IPv6' || a.family === 6 ? `[${a.address.split('%')[0]}]` : a.address);
     }
+    const hostname = os.hostname().toLowerCase();
+    if (hostname) { withPort(hostname); withPort(`${hostname}.local`); }
+    const tunnel = this.urls?.().tunnel;
+    if (tunnel) { try { add(new URL(tunnel).host); } catch { /* ignore */ } }
+    for (const h of this.config.publicHosts || []) add(h);
+    if (client.proxyHost) add(client.proxyHost);
+    return hosts;
+  }
+
+  _hostAllowed(host, client) {
+    return Boolean(host) && this._allowedHosts(client).has(host);
+  }
+
+  _wrongAddress(client, host) {
+    const shown = showHost(host);
+    this.log(`[auth] blocked a sign-in with the right password through an unknown address "${shown}" (${client.ip})`);
+    this._activity('bad', `Blocked a sign-in through "${shown}", an address this laptop doesn't use (${client.ip})`);
+    send(this.hostWs, { type: 'security-alert',
+      message: `Someone signed in with your correct password through "${shown}", an address this laptop doesn't use, so it was blocked. ` +
+        'If that was not you, a fake link may be passing your sign-in on: change your password. ' +
+        'If you do use that address, add it to PUBLIC_HOSTS in the .env file.' });
+    this._sendHostState();
+    send(client.ws, { type: 'auth-failed', reason: 'wrong-address',
+      message: `Your laptop doesn't use the address "${shown}", so it refused the sign-in. Use the computer address shown in its host panel.` });
+  }
+
+  // Step 3, after the device has checked the laptop's proof: a remembered Chromebook signs
+  // this sign-in with its key; anything else gets an email code.
+  async _onContinue(client, msg) {
+    if (client.role !== 'proven' || !client.proven) return;
+    const p = client.proven;
+    client.proven = null;
+    client.role = 'authenticating';
+    if (!this.hostWs) {
+      client.role = 'none';
+      return send(client.ws, { type: 'host-offline', message: 'The host computer is offline.' });
+    }
+    const d = msg.device;
+    if (d && typeof d === 'object' && typeof d.id === 'string' && typeof d.signature === 'string') {
+      const m = await loadSrp();
+      const device = this.accounts.findDevice(d.id);
+      let sig = null;
+      try { sig = m.fromB64(d.signature, 64); } catch { sig = null; }
+      if (client.ws.readyState !== OPEN) return;
+      if (device && sig && verifyDeviceSignature(device.publicKey, m.deviceMessage(p.M2), sig)) {
+        this.accounts.touchDevice(device);
+        client.role = 'none';
+        this._activity('info', `${p.name} signed in from a remembered Chromebook (${client.ip})`);
+        return this._requestApproval(client, { name: p.name, verifiedBy: 'trusted-device', proven: p });
+      }
+      this.log(`[auth] ${p.name} (${client.ip}) used a device key this laptop doesn't trust; asking for an email code`);
+    }
+    if (client.ws.readyState !== OPEN) return;
     client.role = 'code';
-    client.signIn = { name, challenge: this._newChallenge() };
+    client.signIn = { name: p.name, challenge: this._newChallenge(), proven: p };
     return this._emailSignInCode(client);
   }
 
@@ -528,7 +731,7 @@ class SignalingHub {
 
   async _onVerifyCode(client, msg) {
     if (client.role !== 'code' || !client.signIn) return;
-    if (await this._checkLocked(client)) return;
+    if (this._checkLocked(client)) return;
     const s = client.signIn;
     const reset = (reason, message) => {
       client.role = 'none';
@@ -542,12 +745,14 @@ class SignalingHub {
     if (result === 'ok') {
       client.role = 'none';
       client.signIn = null;
+      // "Remember this Chromebook": its public key; the private key stays in the Chromebook.
+      const devicePublicKey = msg.remember ? parseDeviceKey(msg.devicePublicKey) : null;
       this._activity('good', `${s.name} entered the right email code (${client.ip})`);
-      return this._requestApproval(client, { name: s.name, verifiedBy: 'email', remember: Boolean(msg.remember) });
+      return this._requestApproval(client, { name: s.name, verifiedBy: 'email', devicePublicKey, proven: s.proven });
     }
     if (result === 'expired') return reset('code-expired', 'The code expired. Sign in again to get a new one.');
     // Wrong codes count like wrong passwords.
-    this.ipLimiter.fail(client.ip);
+    this.ipLimiter.fail(client.key);
     this.codeLimiter.fail('sign-in');
     this._activity('warn', `Wrong sign-in code from ${s.name} (${client.ip})`);
     this._sendHostState();
@@ -563,7 +768,7 @@ class SignalingHub {
     return this._emailSignInCode(client);
   }
 
-  _requestApproval(client, { name, verifiedBy, remember }) {
+  _requestApproval(client, { name, verifiedBy, devicePublicKey = null, proven }) {
     if (client.ws.readyState !== OPEN) return;
     if (!this.hostWs) return send(client.ws, { type: 'host-offline', message: 'The host computer is offline.' });
     if (!this.room || !this.accounts.exists) {
@@ -574,7 +779,7 @@ class SignalingHub {
     }
     const id = randomToken(12);
     const timer = setTimeout(() => this._resolvePending(id, false, 'timeout'), this.config.approvalTimeoutSeconds * 1000);
-    const entry = { id, client, name, ip: client.ip, timer, verifiedBy, remember };
+    const entry = { id, client, name, ip: client.ip, timer, verifiedBy, devicePublicKey, proven };
     this.pending.set(id, entry);
     client.role = 'pending';
     client.requestId = id;
@@ -614,7 +819,9 @@ class SignalingHub {
       name: entry.name,
       ip: entry.ip,
       verifiedBy: entry.verifiedBy,
-      resumeToken: randomToken(32),
+      // From the sign-in: both sides derived it, it never crossed the network.
+      resumeKey: entry.proven.resumeKey,
+      host: entry.proven.host,
       approvedAt: this.now(),
       suspendTimer: null,
     };
@@ -622,34 +829,51 @@ class SignalingHub {
     client.role = 'session';
     this.log(`[session] ${session.name} (${session.ip}) approved`);
     this._activity('good', `${session.name} is now controlling this laptop (${session.ip})`);
-    let trust = {};
-    if (entry.remember && this.accounts.exists) {
-      const { token } = this.accounts.addDevice(entry.name);
-      trust = { deviceToken: token, deviceDays: DEVICE_DAYS };
-      this._activity('info', `${entry.name} is trusted for ${DEVICE_DAYS} days (no email code needed)`);
+    let device = null;
+    if (entry.devicePublicKey && this.accounts.exists) {
+      device = { id: this.accounts.addDevice(entry.name, entry.devicePublicKey).id, days: DEVICE_DAYS };
+      this._activity('info', `${entry.name} is remembered for ${DEVICE_DAYS} days (no email code needed)`);
     }
     const iceServers = await this.ice.getIceServers(`client-${session.id}`);
     send(client.ws, {
-      type: 'approved', sessionId: session.id, resumeToken: session.resumeToken,
+      type: 'approved', sessionId: session.id,
       iceServers, hostName: this.room.hostName, inputEnabled: this.inputEnabled,
       resumeGraceSeconds: this.allowResume ? this.config.resumeGraceSeconds : 0,
-      ...trust,
+      device,
     });
     send(this.hostWs, { type: 'session-start', sessionId: session.id, name: session.name, ip: session.ip });
     this.input?.setActive(this.inputEnabled);
     this._sendHostState();
   }
 
+  // A dropped connection comes back with an HMAC (keyed by the sign-in's resume key) over this
+  // connection's nonce. The laptop answers with its own HMAC, which the device checks.
   async _onResume(client, msg) {
     if (client.role !== 'none') return;
-    if (await this._checkLocked(client)) return;
+    if (this._checkLocked(client)) return;
     const s = this.session;
-    const valid = s && this.allowResume && this.room && normalizeRoomCode(msg.code) === this.room.code &&
-      msg.sessionId === s.id && tokensEqual(msg.resumeToken, s.resumeToken);
-    if (!valid) {
-      this.ipLimiter.fail(client.ip);
+    const host = normalizeHostName(msg.host);
+    const nonce = client.nonce;
+    client.role = 'authenticating';
+    const m = await loadSrp();
+    let ok = false;
+    let laptopProof = null;
+    if (s && this.allowResume && this.room && normalizeRoomCode(msg.code) === this.room.code && msg.sessionId === s.id && host === s.host) {
+      try {
+        const proof = m.fromB64(msg.proof, m.PROOF_BYTES);
+        ok = m.equalBytes(proof, await m.hmac(s.resumeKey, m.resumeMessage('client', nonce, s.id, host)));
+        if (ok) laptopProof = await m.hmac(s.resumeKey, m.resumeMessage('laptop', nonce, s.id, host));
+      } catch {
+        ok = false;
+      }
+    }
+    if (client.ws.readyState !== OPEN) return;
+    client.role = 'none';
+    if (!ok || this.session !== s) {
+      this.ipLimiter.fail(client.key);
       return send(client.ws, { type: 'resume-failed', message: 'Session expired. Please sign in again.' });
     }
+    client.nonce = crypto.randomBytes(32); // each nonce is good for one resume
     if (s.suspendTimer) { clearTimeout(s.suspendTimer); s.suspendTimer = null; }
     const old = s.client;
     if (old && old.ws !== client.ws) {
@@ -659,11 +883,10 @@ class SignalingHub {
     s.ws = client.ws;
     s.client = client;
     s.ip = client.ip;
-    s.resumeToken = randomToken(32); // rotate on every use
     client.role = 'session';
     this.log(`[session] ${s.name} resumed from ${client.ip}`);
     const iceServers = await this.ice.getIceServers(`client-${s.id}`);
-    send(client.ws, { type: 'resumed', sessionId: s.id, resumeToken: s.resumeToken, iceServers,
+    send(client.ws, { type: 'resumed', sessionId: s.id, proof: m.toB64(laptopProof), iceServers,
       hostName: this.room.hostName, inputEnabled: this.inputEnabled,
       resumeGraceSeconds: this.config.resumeGraceSeconds });
     send(this.hostWs, { type: 'peer-resumed', sessionId: s.id });
@@ -717,4 +940,4 @@ class SignalingHub {
   }
 }
 
-module.exports = { SignalingHub, clientIp, isLoopback, cleanName, MIN_PASSWORD };
+module.exports = { SignalingHub, clientIp, ipKey, isLoopback, cleanName, MIN_PASSWORD, PROTOCOL };

@@ -17,7 +17,7 @@ const { WebSocketServer } = require('ws');
 
 const { load } = require('./config');
 const { IceProvider } = require('./ice');
-const { SignalingHub, isLoopback } = require('./signaling');
+const { SignalingHub, isLoopback, clientIp, ipKey } = require('./signaling');
 const { InputAgent } = require('./input');
 const { AccountStore } = require('./account');
 const { SmtpMailer } = require('./mailer');
@@ -61,46 +61,66 @@ function lanUrls(port, secure) {
   return urls;
 }
 
-function staticHandler(root, { allowHost }) {
-  const hostDir = path.join(root, 'host') + path.sep;
-  return (req, res) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      res.writeHead(405, SECURITY_HEADERS);
-      return res.end();
-    }
-    let urlPath;
-    try {
-      urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
-    } catch {
-      res.writeHead(400, SECURITY_HEADERS);
-      return res.end();
-    }
-    if (urlPath === '/') urlPath = allowHost ? '/host/host.html' : '/index.html';
-    if (urlPath === '/healthz') {
-      res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain' });
-      return res.end('ok');
-    }
-    const file = path.normalize(path.join(root, urlPath));
-    if (!file.startsWith(root + path.sep)) {
-      res.writeHead(403, SECURITY_HEADERS);
-      return res.end();
-    }
-    // Check the *resolved* path (case-insensitive for Windows) so encoded
-    // "../" or different casing can't reach the host panel on the public port.
-    if (!allowHost && file.toLowerCase().startsWith(hostDir.toLowerCase())) {
-      res.writeHead(404, SECURITY_HEADERS);
-      return res.end('Not found');
-    }
-    fs.stat(file, (err, st) => {
-      if (err || !st.isFile()) {
-        res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain' });
-        return res.end('Not found');
+// Every file that may be served, found once at startup: a request is looked up by its exact
+// path and never turned into a file path, so "..", %00, odd casing or Windows tricks like
+// "host." or "host::$INDEX_ALLOCATION" can't reach anything else. The public port gets no
+// host panel files.
+function fileMap(root, { allowHost }) {
+  const files = new Map();
+  const walk = (dir, url) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!allowHost && !url && entry.name === 'host') continue;
+        walk(full, `${url}/${entry.name}`);
+      } else if (entry.isFile() && entry.name !== 'package.json' && MIME[path.extname(entry.name).toLowerCase()]) {
+        files.set(`${url}/${entry.name}`, full);
       }
-      res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Content-Length': st.size });
-      if (req.method === 'HEAD') return res.end();
-      fs.createReadStream(file).pipe(res);
-    });
+    }
   };
+  walk(root, '');
+  return files;
+}
+
+function reply(res, status, body = '') {
+  res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(body);
+}
+
+function staticHandler(root, { allowHost, hostOk = () => true }) {
+  const files = fileMap(root, { allowHost });
+  const home = allowHost ? '/host/host.html' : '/index.html';
+  return (req, res) => {
+    try {
+      if (!hostOk(req)) return reply(res, 421, 'Wrong address');
+      if (req.method !== 'GET' && req.method !== 'HEAD') return reply(res, 405);
+      let urlPath;
+      try { urlPath = new URL(req.url, 'http://x').pathname; } catch { return reply(res, 400); }
+      if (urlPath === '/') urlPath = home;
+      if (urlPath === '/healthz') return reply(res, 200, 'ok');
+      let file = files.get(urlPath);
+      if (!file) { try { file = files.get(decodeURIComponent(urlPath)); } catch { /* bad escape */ } }
+      if (!file) return reply(res, 404, 'Not found');
+      fs.stat(file, (err, st) => {
+        if (err || !st.isFile()) return reply(res, 404, 'Not found');
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': MIME[path.extname(file).toLowerCase()], 'Content-Length': st.size });
+        if (req.method === 'HEAD') return res.end();
+        fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+      });
+    } catch {
+      try { reply(res, 500); } catch { res.destroy(); }
+    }
+  };
+}
+
+function refuse(socket, status, text) {
+  socket.once('finish', () => socket.destroy());
+  try { socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); } catch { socket.destroy(); }
+}
+
+function pathOf(req) {
+  try { return new URL(req.url, 'http://x').pathname; } catch { return null; }
 }
 
 function startHeartbeat(wss) {
@@ -148,6 +168,7 @@ function start(overrides = {}) {
   const accounts = overrides.accounts || new AccountStore({ dir: config.dataDir, log });
   const mailer = overrides.mailer || new SmtpMailer();
   const hub = new SignalingHub({ config, ice, input, accounts, mailer, log });
+  require('./srp').srp().catch((err) => log(`[auth] the sign-in module failed to load: ${err.message}`));
   input.onPanic = () => hub._endSession('host-panic-hotkey');
 
   const secure = Boolean(config.tlsCert && config.tlsKey);
@@ -159,32 +180,70 @@ function start(overrides = {}) {
   const publicServer = secure
     ? https.createServer({ cert: fs.readFileSync(config.tlsCert), key: fs.readFileSync(config.tlsKey) }, publicHandler)
     : http.createServer(publicHandler);
+  publicServer.maxConnections = Math.max(64, config.maxSockets * 2);
   const publicWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   startHeartbeat(publicWss);
+  // Open sockets per device address (an IPv6 /64 counts as one), and in total.
+  const perIp = new Map();
+  const tooMany = (key) => (perIp.get(key) || 0) >= config.maxSocketsPerIp || publicWss.clients.size >= config.maxSockets;
   publicServer.on('upgrade', (req, socket, head) => {
-    if (new URL(req.url, 'http://x').pathname !== '/ws') return socket.destroy();
-    publicWss.handleUpgrade(req, socket, head, (ws) => {
-      publicWss.emit('connection', ws, req);
-      hub.attachClient(ws, req);
-    });
+    socket.on('error', () => {});
+    try {
+      if (pathOf(req) !== '/ws') return refuse(socket, 404, 'Not Found');
+      const key = ipKey(clientIp(req, config.trustProxyHeaders));
+      if (tooMany(key)) {
+        log(`[server] refused a connection: too many open from ${key}`);
+        return refuse(socket, 503, 'Service Unavailable');
+      }
+      publicWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', () => {});
+        // (the new socket is already in publicWss.clients here)
+        if ((perIp.get(key) || 0) >= config.maxSocketsPerIp || publicWss.clients.size > config.maxSockets) {
+          return ws.close(1013, 'Too many connections');
+        }
+        perIp.set(key, (perIp.get(key) || 0) + 1);
+        ws.on('close', () => {
+          const n = (perIp.get(key) || 1) - 1;
+          if (n > 0) perIp.set(key, n); else perIp.delete(key);
+        });
+        publicWss.emit('connection', ws, req);
+        hub.attachClient(ws, req);
+      });
+    } catch (err) {
+      log(`[server] bad connection request: ${err.message}`);
+      socket.destroy();
+    }
   });
 
   // ---- host-only server (loopback)
-  const hostServer = http.createServer(staticHandler(config.publicDir, { allowHost: true }));
+  // Only this computer's own names are answered: a web page whose name points at 127.0.0.1
+  // (DNS rebinding) sends its own name, so it gets nothing.
+  const hostNames = () => {
+    const port = hostServer.address()?.port;
+    return new Set([`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]);
+  };
+  const hostOk = (req) => hostNames().has(String(req.headers.host || '').toLowerCase());
+  const hostServer = http.createServer(staticHandler(config.publicDir, { allowHost: true, hostOk }));
   const hostWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   startHeartbeat(hostWss);
   hostServer.on('upgrade', (req, socket, head) => {
-    const origin = req.headers.origin || '';
-    const allowed = [`http://localhost:${config.hostPort}`, `http://127.0.0.1:${config.hostPort}`];
-    if (new URL(req.url, 'http://x').pathname !== '/host-ws' || !isLoopback(req.socket.remoteAddress) || !allowed.includes(origin)) {
-      log(`[host] rejected control connection (origin "${origin}", from ${req.socket.remoteAddress})`);
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-      return socket.destroy();
+    socket.on('error', () => {});
+    try {
+      const origin = req.headers.origin || '';
+      const allowed = [`http://localhost:${config.hostPort}`, `http://127.0.0.1:${config.hostPort}`];
+      if (pathOf(req) !== '/host-ws' || !isLoopback(req.socket.remoteAddress) || !allowed.includes(origin) || !hostOk(req)) {
+        log(`[host] rejected control connection (origin "${String(origin).slice(0, 100)}", from ${req.socket.remoteAddress})`);
+        return refuse(socket, 403, 'Forbidden');
+      }
+      hostWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', () => {});
+        hostWss.emit('connection', ws, req);
+        hub.attachHost(ws);
+      });
+    } catch (err) {
+      log(`[host] bad connection request: ${err.message}`);
+      socket.destroy();
     }
-    hostWss.handleUpgrade(req, socket, head, (ws) => {
-      hostWss.emit('connection', ws, req);
-      hub.attachHost(ws);
-    });
   });
 
   let tunnelProc = null;
@@ -235,6 +294,10 @@ function start(overrides = {}) {
 }
 
 if (require.main === module) {
+  if (Number(process.versions.node.split('.')[0]) < 20) {
+    console.error(`Chicken Remote needs Node.js 20 or newer (this computer has ${process.version}). Install the LTS version from https://nodejs.org and start it again.`);
+    process.exit(1);
+  }
   const app = start();
   app.ready.catch((err) => {
     console.error(`Failed to start: ${err.message}`);

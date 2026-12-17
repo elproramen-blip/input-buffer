@@ -340,6 +340,9 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
   position: fixed; inset: 0; background: rgba(3, 4, 8, .72); backdrop-filter: blur(8px);
   display: grid; place-items: center; z-index: 50; padding: 16px; animation: fade .2s ease both; overflow: auto;
 }
+/* A join request shows above any other dialog that's open (its Approve button waits a second,
+   so a click meant for the dialog underneath can't approve anyone). */
+#request-modal { z-index: 55; }
 .modal { width: min(460px, 100%); animation: modal-in .42s var(--ease) both; background: linear-gradient(180deg, #1a1f2e, #10131d); }
 .modal.wide { width: min(560px, 100%); }
 .modal .actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 10px; flex-wrap: wrap; }
@@ -557,3 +560,7 @@ label.field small.min-pw { color: var(--faint); font-weight: 500; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; animation-delay: 0s !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
 }
+
+/* Host panel: one-time move to the secure sign-in, and the approval dialog's own focus */
+.upgrade-card { margin-bottom: 18px; border-color: rgba(255, 194, 61, .45); }
+.modal[tabindex="-1"]:focus { outline: none; }

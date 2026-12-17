@@ -2,6 +2,16 @@
 // the background floor fade. The animated background itself is app/js/bg.js.
 // Everything here is decoration: the page is complete without it.
 (() => {
+  // Not inside another site's frame (clickjacking); GitHub Pages can't send the header for it.
+  if (window.top !== window.self) {
+    const p = document.createElement('p');
+    p.style.cssText = 'font: 16px system-ui, sans-serif; color: #fff; padding: 24px';
+    const a = Object.assign(document.createElement('a'), { href: location.href, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the Chicken Remote website in its own tab' });
+    a.style.color = '#8be9ff';
+    p.append(a);
+    document.body.replaceChildren(p);
+    return;
+  }
   const root = document.documentElement;
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   root.classList.add('js');

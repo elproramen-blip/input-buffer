@@ -5,9 +5,30 @@ import {
 } from './common.js';
 import { InputCapture } from './input.js';
 import { StatsMonitor, rateQuality } from './stats.js';
+import * as srp from './srp.js';
+import * as keystore from './keystore.js';
 
-const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName', server: 'cr.server', email: 'cr.email', trust: 'cr.trust' };
+// Never run inside another site's page: it could lay its own buttons over this one and trick
+// you into clicking (clickjacking). GitHub Pages can't send the header that forbids framing,
+// so the app checks for itself.
+if (window.top !== window.self) {
+  const p = document.createElement('p');
+  p.style.cssText = 'font: 16px system-ui, sans-serif; color: #fff; padding: 24px; max-width: 520px';
+  const a = document.createElement('a');
+  a.href = location.href;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.style.color = '#8be9ff';
+  a.textContent = 'Open Chicken Remote in its own tab';
+  p.append("For your safety, Chicken Remote doesn't run inside other pages. ", a);
+  document.body.replaceChildren(p);
+  throw new Error('Chicken Remote refuses to run inside a frame');
+}
+
+const PROTOCOL = 2; // the laptop's sign-in version this app speaks (see server/signaling.js)
+const LS = { recent: 'cr.recent', prefs: 'cr.prefs', name: 'cr.deviceName', server: 'cr.server', email: 'cr.email' };
 const SS = { session: 'cr.session' };
+localStorage.removeItem('cr.trust'); // trusted-device tokens from before the secure sign-in
 // "site" = this page is hosted on GitHub Pages and talks to the laptop by its
 // computer address; otherwise it is served by the laptop itself (same origin).
 const SITE_MODE = document.querySelector('meta[name="cr-mode"]')?.content === 'site';
@@ -24,11 +45,15 @@ const app = {
   wsFails: 0,
   server: null,         // site mode: wss://…/ws of the laptop
   serverName: '',       // site mode: what the user typed, e.g. the tunnel words
-  pendingJoin: false,   // site mode: send the join as soon as the socket opens
-  creds: null,          // { code, email, password, name, deviceToken } kept in memory only
+  conn: null,           // this connection's sign-in state (see openWs)
+  pendingJoin: false,   // start the sign-in as soon as the laptop says hello
+  // { code, email, name, password } in memory only; once the password has been turned into
+  // the sign-in secret x (for this laptop's salt), the password itself is dropped.
+  creds: null,
+  pendingDeviceKey: null, // key pair for "Remember this Chromebook", until the laptop approves
   codeClock: null,      // { resendAt, expiresAt } of the emailed sign-in code
   codeBusy: { verify: null, resend: null },
-  session: safeJson(sessionStorage.getItem(SS.session)), // { code, sessionId, resumeToken, hostName, server, serverName }
+  session: loadSession(), // { code, sessionId, resumeKey, host, hostName, server, serverName }
   iceServers: [],
   view: 'dashboard',
   pc: null,
@@ -50,6 +75,12 @@ const app = {
 window.__client = app; // exposed for debugging and automated tests
 
 function safeJson(s) { try { return JSON.parse(s); } catch { return null; } }
+function loadSession() {
+  const s = safeJson(sessionStorage.getItem(SS.session));
+  if (s && typeof s.resumeKey === 'string' && typeof s.sessionId === 'string' && typeof s.host === 'string') return s;
+  sessionStorage.removeItem(SS.session);
+  return null;
+}
 function savePrefs() { localStorage.setItem(LS.prefs, JSON.stringify(prefs)); }
 
 // ================================================================== views
@@ -94,6 +125,12 @@ function setStatus(kind, text) {
 // ============================================================== signaling
 function signalingUrl() { return SITE_MODE ? app.server : wsUrl('/ws'); }
 
+// The address this app connects to. It is part of the sign-in proofs, so a fake page that
+// passes your sign-in on to your real laptop gets refused by the laptop.
+function serverHost() {
+  try { return new URL(signalingUrl()).host.toLowerCase(); } catch { return ''; }
+}
+
 function openWs() {
   clearTimeout(app.wsTimer);
   const url = signalingUrl();
@@ -108,21 +145,23 @@ function openWs() {
     return;
   }
   app.ws = ws;
+  // stage: idle -> auth (proofs being exchanged) -> signed-in (the laptop proved itself) -> session
+  const conn = { ws, host: serverHost(), nonce: null, stage: 'idle', proven: false, auth: null, resumeKey: null, usedDevice: null, resuming: false, queue: Promise.resolve() };
+  app.conn = conn;
   let opened = false;
   ws.onopen = () => {
     opened = true;
     app.wsBackoff = 500;
     app.wsFails = 0;
     $('#st-server').textContent = 'Online';
-    // Resume an approved session after a signaling drop or page reload.
-    if (app.session) {
-      send({ type: 'resume', code: app.session.code, sessionId: app.session.sessionId, resumeToken: app.session.resumeToken });
-    } else if (app.pendingJoin && app.creds) {
-      app.pendingJoin = false;
-      send({ type: 'join', ...app.creds });
-    }
+    // The resume or sign-in starts when the laptop's hello (with this connection's nonce) arrives.
   };
-  ws.onmessage = (e) => onServer(JSON.parse(e.data));
+  ws.onmessage = (e) => {
+    const msg = safeJson(e.data);
+    if (!msg || typeof msg.type !== 'string') return;
+    // One message at a time, in order: some steps wait for WebCrypto.
+    conn.queue = conn.queue.then(() => (app.conn === conn ? onServer(msg, conn) : null)).catch((err) => console.error(err));
+  };
   ws.onclose = () => {
     if (app.ws !== ws) return;
     app.wsFails++;
@@ -162,11 +201,8 @@ function useServer(parsed) {
   localStorage.setItem(LS.server, parsed.name);
   $('#st-address').textContent = parsed.name;
   if (same && app.ws && app.ws.readyState <= WebSocket.OPEN) {
-    if (app.ws.readyState === WebSocket.OPEN && app.pendingJoin && app.creds) {
-      app.pendingJoin = false;
-      send({ type: 'join', ...app.creds });
-    }
-    return; // still connecting: onopen sends the pending join
+    if (app.pendingJoin && app.creds) beginJoin();
+    return; // still connecting: the laptop's hello starts the pending sign-in
   }
   if (app.ws) { const old = app.ws; app.ws = null; old.close(); }
   app.wsFails = 0;
@@ -180,14 +216,25 @@ function send(msg) {
   return false;
 }
 
-function onServer(msg) {
+// Messages a laptop may only send once it has proved, on this connection, that it knows your
+// password (or the session's key, on resume). A fake laptop can't, so it can't ask for codes,
+// show a stream or receive your keys and clicks.
+const NEEDS_PROOF = new Set(['code-sending', 'code-required', 'code-invalid', 'code-wait', 'waiting-approval',
+  'approved', 'denied', 'host-offline', 'signal', 'input-enabled', 'session-ended']);
+
+async function onServer(msg, conn) {
+  if (NEEDS_PROOF.has(msg.type) && !conn.proven) return;
   switch (msg.type) {
     case 'hello':
-      setStatus(msg.hostOnline ? 'good' : 'warn', msg.hostOnline ? 'Host online' : 'Host offline');
-      $('#st-host').textContent = !msg.hostOnline ? 'Offline'
-        : msg.accountReady === false ? 'Online, account not set up yet' : msg.hasRoom ? 'Online, room open' : 'Online, no room yet';
-      return;
+      return onHello(msg, conn);
+    case 'auth-challenge':
+      return onChallenge(msg, conn);
+    case 'auth-ok':
+      return onAuthOk(msg, conn);
     case 'auth-failed':
+      conn.stage = 'idle';
+      conn.auth = null;
+      if (app.rejoinTimer && msg.reason === 'busy') return; // the next attempt follows shortly
       stopRejoin();
       releaseCodeBusy();
       app.creds = null;
@@ -213,21 +260,27 @@ function onServer(msg) {
       releaseCodeBusy();
       return waitingApproval(msg);
     case 'host-offline':
+      conn.stage = 'idle';
       if (app.creds && app.rejoinTimer) return; // keep retrying quietly
       show('dashboard');
       dashAlert(msg.message);
       return;
     case 'denied':
+      conn.stage = 'idle';
       if (app.rejoinTimer && msg.reason === 'busy') return;
       stopRejoin();
       app.creds = null;
+      app.pendingDeviceKey = null;
       show('dashboard');
       dashAlert(msg.message);
       return;
     case 'approved':
+      return onApproved(msg, conn);
     case 'resumed':
-      return onApproved(msg);
+      return onResumed(msg, conn);
     case 'resume-failed':
+      conn.stage = 'idle';
+      conn.resuming = false;
       clearSession();
       if (app.creds) { startRejoin('Session expired', 'Asking the host to approve again…'); return; }
       closePeer();
@@ -241,21 +294,219 @@ function onServer(msg) {
       toast(msg.enabled ? 'The host enabled remote control' : 'The host paused remote control (view only)');
       return;
     case 'session-ended':
+      conn.stage = 'idle';
       return onSessionEnded(msg.reason);
     default:
   }
 }
 
-function onApproved(msg) {
-  stopRejoin();
-  if (msg.deviceToken && app.creds?.email) {
-    saveTrust(app.creds.email, msg.deviceToken, msg.deviceDays || 30);
-    app.creds.deviceToken = msg.deviceToken;
-    toast(`This Chromebook is remembered for ${msg.deviceDays || 30} days.`);
+const OUTDATED_LAPTOP = 'Your laptop runs an older version of Chicken Remote. Update it on the laptop (download the new version from the website), then sign in. Nothing was sent to it.';
+
+function onHello(msg, conn) {
+  try { conn.nonce = srp.fromB64(msg.nonce, 32); } catch { conn.nonce = null; }
+  if (msg.proto !== PROTOCOL || !conn.nonce) {
+    // An old laptop would want the password itself; this app never sends it.
+    conn.outdated = true;
+    setStatus('bad', 'Your laptop needs an update');
+    $('#st-host').textContent = 'Running an older Chicken Remote';
+    if (app.session || app.pendingJoin || app.rejoinTimer || app.view === 'connecting') {
+      stopRejoin();
+      app.pendingJoin = false;
+      app.creds = null;
+      clearSession();
+      closePeer();
+      show('dashboard');
+      dashAlert(OUTDATED_LAPTOP);
+    }
+    return;
   }
+  setStatus(msg.hostOnline ? 'good' : 'warn', msg.hostOnline ? 'Host online' : 'Host offline');
+  $('#st-host').textContent = !msg.hostOnline ? 'Offline'
+    : msg.accountUpgrade ? 'Online, needs a one-time update in its host panel'
+      : msg.accountReady === false ? 'Online, account not set up yet' : msg.hasRoom ? 'Online, room open' : 'Online, no room yet';
+  // Resume an approved session after a signaling drop or page reload.
+  if (app.session) return sendResume(conn);
+  if (app.pendingJoin && app.creds) beginJoin();
+}
+
+// Starts the sign-in now, or as soon as the laptop's hello arrives.
+function beginJoin() {
+  const conn = app.conn;
+  if (!conn?.nonce || conn.ws.readyState !== WebSocket.OPEN) { app.pendingJoin = true; return; }
+  app.pendingJoin = false;
+  if (conn.outdated) {
+    app.creds = null;
+    show('dashboard');
+    openJoin(null, OUTDATED_LAPTOP, app.serverName);
+    return;
+  }
+  if (conn.stage !== 'idle') { send({ type: 'cancel' }); conn.stage = 'idle'; conn.auth = null; }
+  startJoin(conn);
+}
+
+// Step 1: a fresh secret a; only the public A goes to the laptop, never the password.
+function startJoin(conn) {
+  if (!app.creds || !conn?.nonce || conn.outdated || conn.stage !== 'idle') return false;
+  const start = srp.clientStart();
+  conn.stage = 'auth';
+  conn.auth = { a: start.a, A: start.A };
+  const c = app.creds;
+  return send({ type: 'join', code: c.code, email: c.email, name: c.name, host: conn.host, A: srp.toB64(start.Abytes) });
+}
+
+// x, the secret made from the password with PBKDF2 (slow on purpose), is kept for automatic
+// re-joins to this laptop; the password itself is dropped once x is made.
+async function passwordKey(salt, iterations) {
+  const c = app.creds;
+  const id = `${srp.toB64(salt)}|${iterations}`;
+  if (c.x?.id === id) return c.x.value;
+  if (typeof c.password !== 'string') return null;
+  const value = await srp.deriveX(c.password, salt, iterations);
+  if (app.creds === c) { c.x = { id, value }; delete c.password; }
+  return value;
+}
+
+function signInFailed(text) {
+  if (app.conn) { app.conn.stage = 'idle'; app.conn.auth = null; }
+  send({ type: 'cancel' });
+  stopRejoin();
+  releaseCodeBusy();
+  app.creds = null;
+  show('dashboard');
+  openJoin(null, text, app.serverName);
+}
+
+// Step 2: the laptop's salt, rounds and B -> our proof M1. We also work out the proof M2 that
+// only the real laptop (which knows your password's verifier) can send back.
+async function onChallenge(msg, conn) {
+  const auth = conn.auth;
+  if (!auth || auth.M2 || !app.creds) return;
+  let salt;
+  let B;
+  try {
+    salt = srp.fromB64(msg.salt);
+    B = srp.fromB64(msg.B, srp.GROUP.len);
+    if (salt.length < 8 || salt.length > 64) throw new Error('salt');
+  } catch {
+    return signInFailed("Your computer sent a sign-in reply this app doesn't understand.");
+  }
+  if (app.view === 'connecting') $('#connecting-sub').textContent = 'Checking your password…';
+  let x;
+  let proofs;
+  try {
+    x = await passwordKey(salt, msg.iterations);
+    if (x !== null) proofs = await srp.clientProofs({ a: auth.a, A: auth.A, x, B, salt, email: app.creds.email, host: conn.host });
+  } catch {
+    return signInFailed("Your computer sent a sign-in reply this app doesn't understand.");
+  }
+  if (app.conn !== conn || conn.auth !== auth) return;
+  if (x === null) return signInFailed('Sign in again: the password changed on your laptop.');
+  auth.M2 = proofs.M2;
+  auth.resumeKey = proofs.resumeKey;
+  send({ type: 'auth-proof', M1: srp.toB64(proofs.M1) });
+}
+
+// Step 3: the laptop's proof. Only after it checks out does the app go on.
+async function onAuthOk(msg, conn) {
+  const auth = conn.auth;
+  if (!auth?.M2) return;
+  let M2 = null;
+  try { M2 = srp.fromB64(msg.M2, srp.PROOF_BYTES); } catch { M2 = null; }
+  if (!M2 || !srp.equalBytes(M2, auth.M2)) return notYourLaptop(conn);
+  conn.proven = true;
+  conn.stage = 'signed-in';
+  conn.resumeKey = auth.resumeKey;
+  conn.auth = null;
+  // A remembered Chromebook signs this sign-in (and only this one) with its key.
+  const email = app.creds?.email;
+  const saved = email ? await keystore.load(email).catch(() => null) : null;
+  let device = null;
+  if (saved) {
+    try {
+      device = { id: saved.id, signature: await keystore.sign(saved, srp.deviceMessage(M2)) };
+      conn.usedDevice = email;
+    } catch { device = null; }
+  }
+  if (app.conn !== conn) return;
+  send({ type: 'continue', device });
+}
+
+// The other end couldn't prove it knows your password, so it isn't your laptop: stop at once,
+// and don't connect to that address again by ourselves.
+function notYourLaptop(conn) {
+  const where = SITE_MODE ? app.serverName : location.host;
+  stopRejoin();
+  releaseCodeBusy();
+  app.creds = null;
+  app.pendingJoin = false;
+  app.pendingDeviceKey = null;
+  clearSession();
+  closePeer();
+  clearTimeout(app.wsTimer);
+  if (app.ws === conn.ws) { app.ws = null; app.conn = null; }
+  try { conn.ws.close(); } catch { /* ignore */ }
+  if (SITE_MODE) {
+    if (localStorage.getItem(LS.server) === app.serverName) localStorage.removeItem(LS.server);
+    app.server = null;
+    app.serverName = '';
+    $('#st-address').textContent = 'Not set';
+  }
+  setStatus('bad', 'Stopped: not your laptop');
+  $('#st-server').textContent = 'Disconnected';
+  $('#st-host').textContent = '-'; // whatever that computer claimed about itself means nothing
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  show('dashboard');
+  dashAlert(`Stopped: the computer at "${where}" is not your laptop. It couldn't prove it knows your password, so Chicken Remote disconnected before sending anything else. Your password was never sent. Only use the computer address shown in your laptop's host panel.`);
+}
+
+// A dropped connection comes back by proving it holds this session's key (an HMAC over the
+// laptop's fresh nonce); the laptop answers with its own proof.
+async function sendResume(conn) {
+  const s = app.session;
+  if (!s || !conn.nonce || conn.stage !== 'idle') return;
+  if (s.host !== conn.host) { clearSession(); return; }
+  let proof;
+  try {
+    proof = await srp.hmac(srp.fromB64(s.resumeKey, 32), srp.resumeMessage('client', conn.nonce, s.sessionId, conn.host));
+  } catch { clearSession(); return; }
+  if (app.conn !== conn || app.session !== s) return;
+  conn.stage = 'resume';
+  conn.resuming = true;
+  send({ type: 'resume', code: s.code, sessionId: s.sessionId, host: conn.host, proof: srp.toB64(proof) });
+}
+
+async function onResumed(msg, conn) {
+  const s = app.session;
+  if (!s || !conn.resuming || msg.sessionId !== s.sessionId) return;
+  conn.resuming = false;
+  let key = null;
+  let ok = false;
+  try {
+    key = srp.fromB64(s.resumeKey, 32);
+    const expected = await srp.hmac(key, srp.resumeMessage('laptop', conn.nonce, s.sessionId, conn.host));
+    ok = srp.equalBytes(srp.fromB64(msg.proof, srp.PROOF_BYTES), expected);
+  } catch { ok = false; }
+  if (app.conn !== conn) return;
+  if (!ok) return notYourLaptop(conn);
+  conn.proven = true;
+  conn.resumeKey = key;
+  return onApproved(msg, conn);
+}
+
+function onApproved(msg, conn) {
+  stopRejoin();
+  conn.stage = 'session';
+  const email = app.creds?.email;
+  if (msg.type === 'approved' && msg.device?.id && app.pendingDeviceKey && email) {
+    const days = Number(msg.device.days) || 30;
+    keystore.save(email, { id: String(msg.device.id), pair: app.pendingDeviceKey, days })
+      .then(() => toast(`This Chromebook is remembered for ${days} days.`))
+      .catch(() => toast("Couldn't remember this Chromebook: the browser blocked its storage."));
+  }
+  app.pendingDeviceKey = null;
   const code = app.session?.code || app.creds?.code;
   app.session = {
-    code, sessionId: msg.sessionId, resumeToken: msg.resumeToken, hostName: msg.hostName,
+    code, sessionId: msg.sessionId, resumeKey: srp.toB64(conn.resumeKey), host: conn.host, hostName: msg.hostName,
     server: app.server, serverName: app.serverName,
   };
   sessionStorage.setItem(SS.session, JSON.stringify(app.session));
@@ -305,7 +556,8 @@ function startRejoin(title, sub) {
   stopRejoin();
   const attempt = () => {
     if (!app.creds) return stopRejoin();
-    send({ type: 'join', ...app.creds });
+    if (!app.conn?.nonce) { app.pendingJoin = true; return; } // the hello starts it
+    startJoin(app.conn); // does nothing while a sign-in is already under way
   };
   attempt();
   app.rejoinTimer = setInterval(attempt, 6000);
@@ -318,10 +570,10 @@ $('#code-remember').checked = Boolean(prefs.rememberDevice);
 
 function showCodeStep(msg, sending) {
   stopRejoin();
-  // We sent a trusted-device token but the laptop asked for a code: the token is no longer valid.
-  if (app.creds?.deviceToken) {
-    forgetTrust(app.creds.email);
-    app.creds.deviceToken = undefined;
+  // We signed with a remembered key but the laptop asked for a code: it no longer trusts the key.
+  if (app.conn?.usedDevice) {
+    keystore.forget(app.conn.usedDevice).catch(() => {});
+    app.conn.usedDevice = null;
   }
   if (app.view !== 'code') {
     codeUi.clear();
@@ -359,7 +611,7 @@ function releaseCodeBusy(which) {
   }
 }
 
-function submitCode() {
+async function submitCode() {
   if (app.codeBusy.verify || !$('#code-sending').hidden) return;
   const code = codeUi.value();
   if (code.length !== 6) { $('#code-error').textContent = 'Enter all 6 digits from the email.'; return; }
@@ -367,7 +619,17 @@ function submitCode() {
   prefs.rememberDevice = $('#code-remember').checked;
   savePrefs();
   app.codeBusy.verify = busy($('#code-submit'));
-  if (!send({ type: 'verify-code', code, remember: prefs.rememberDevice })) {
+  // "Remember this Chromebook": a new key pair; only its public half goes to the laptop.
+  let devicePublicKey;
+  app.pendingDeviceKey = null;
+  if (prefs.rememberDevice) {
+    try {
+      const key = await keystore.createKey();
+      app.pendingDeviceKey = key.pair;
+      devicePublicKey = key.publicKey;
+    } catch { toast("This browser can't remember devices; you'll get an email code next time."); }
+  }
+  if (!send({ type: 'verify-code', code, remember: Boolean(devicePublicKey), devicePublicKey })) {
     releaseCodeBusy('verify');
     $('#code-error').textContent = 'Not connected to your computer right now. Try again in a moment.';
   }
@@ -381,8 +643,10 @@ $('#code-resend').onclick = () => {
 };
 $('#code-cancel').onclick = () => {
   send({ type: 'cancel' });
+  if (app.conn) app.conn.stage = 'idle';
   releaseCodeBusy();
   app.creds = null;
+  app.pendingDeviceKey = null;
   app.codeClock = null;
   show('dashboard');
 };
@@ -400,24 +664,6 @@ function waitingApproval(msg) {
   app.viewTimer = setTimeout(go, 500);
 }
 
-// Trusted-device tokens ("Remember this Chromebook"), stored per account email.
-const trustKey = (email) => String(email || '').trim().toLowerCase();
-function loadTrust() { return safeJson(localStorage.getItem(LS.trust)) || {}; }
-function deviceTokenFor(email) {
-  const t = loadTrust()[trustKey(email)];
-  return t && t.expiresAt > Date.now() ? t.token : undefined;
-}
-function saveTrust(email, token, days) {
-  const all = loadTrust();
-  for (const [k, v] of Object.entries(all)) if (!v || v.expiresAt <= Date.now()) delete all[k];
-  all[trustKey(email)] = { token, expiresAt: Date.now() + days * 86400000 };
-  localStorage.setItem(LS.trust, JSON.stringify(all));
-}
-function forgetTrust(email) {
-  const all = loadTrust();
-  delete all[trustKey(email)];
-  localStorage.setItem(LS.trust, JSON.stringify(all));
-}
 
 // ================================================================= WebRTC
 function signal(data) { send({ type: 'signal', data }); }
@@ -574,9 +820,13 @@ async function statsTick() {
   const hs = app.hostStats;
   const ping = app.pingMs != null ? Math.round(app.pingMs) : s.rttMs;
   const q = rateQuality({ pingMs: ping, loss: s.loss, fps: s.fps, targetFps: hs?.tier?.fps || prefs.quality.fps });
+  const quality = document.createElement('span');
+  quality.className = `q-${q.cls}`;
+  quality.textContent = `● ${q.label}`;
+  const hostFps = Number(hs?.tier?.fps);
   const lines = [
-    ['Quality', `<span class="q-${q.cls}">● ${q.label}</span>`],
-    ['FPS', `${Math.round(s.fps)}${hs?.tier ? ` / ${hs.tier.fps}` : ''}`],
+    ['Quality', quality],
+    ['FPS', `${Math.round(s.fps)}${Number.isFinite(hostFps) ? ` / ${Math.round(hostFps)}` : ''}`],
     ['Ping', ping != null ? `${ping} ms` : '-'],
     ['Bitrate', fmtBitrate(s.bitrate)],
     ['Resolution', s.width ? `${s.width}×${s.height}` : '-'],
@@ -586,10 +836,17 @@ async function statsTick() {
     ['Buffer', s.jitterBufferMs != null ? `${Math.round(s.jitterBufferMs)} ms` : '-'],
     ['Route', s.route],
   ];
-  $('#stats-overlay').innerHTML = lines.map(([k, v]) => `<div><span class="k">${k}</span>${v}</div>`).join('');
+  $('#stats-overlay').replaceChildren(...lines.map(([k, v]) => {
+    const row = document.createElement('div');
+    const label = document.createElement('span');
+    label.className = 'k';
+    label.textContent = k;
+    row.append(label, v);
+    return row;
+  }));
   $('#i-codec').textContent = s.codec;
   $('#i-decoder').textContent = `${s.decoder}${s.hwDecode === true ? ' (hardware)' : s.hwDecode === false ? ' (software)' : ''}`;
-  $('#i-encoder').textContent = hs?.encoder || '-';
+  $('#i-encoder').textContent = typeof hs?.encoder === 'string' ? hs.encoder.slice(0, 80) : '-';
   $('#i-route').textContent = s.route;
 }
 
@@ -700,6 +957,7 @@ function reconnectOverlay(title, sub) {
 
 function leave() {
   send({ type: 'leave' });
+  if (app.conn) app.conn.stage = 'idle';
   stopRejoin();
   app.creds = null;
   closePeer();
@@ -748,11 +1006,20 @@ function joinError(text) {
   box.append(div);
 }
 
-function openJoin(code, error, server) {
+// `fromLink`: opened from a "Chromebook link". Links only fill in the form: nothing connects
+// until you press Sign in, and you're asked to check an address you haven't used before.
+function openJoin(code, error, server, { fromLink = false } = {}) {
   $('#join-modal').hidden = false;
   joinError(error);
   if (code) $('#j-code').value = code;
   if (SITE_MODE) $('#j-server').value = server || $('#j-server').value || app.serverName || localStorage.getItem(LS.server) || '';
+  const linked = fromLink && server ? normalizeServer(server, location.protocol) : null;
+  const note = $('#join-link-note');
+  note.hidden = !linked || Boolean(linked.error) || linked.name === app.serverName;
+  if (!note.hidden) {
+    note.replaceChildren('This link filled in the computer address ', Object.assign(document.createElement('b'), { textContent: linked.name }),
+      '. Check that it matches the address in your laptop\'s host panel before you sign in.');
+  }
   if (!$('#j-email').value) $('#j-email').value = localStorage.getItem(LS.email) || '';
   $('#j-name').value = localStorage.getItem(LS.name) || 'Chromebook';
   $('#j-password').value = '';
@@ -782,7 +1049,8 @@ $('#join-form').addEventListener('submit', (e) => {
   localStorage.setItem(LS.email, email);
   $('#join-modal').hidden = true;
   clearSession();
-  app.creds = { code, email, password, name, deviceToken: deviceTokenFor(email) };
+  app.creds = { code, email, password, name };
+  app.pendingDeviceKey = null;
   if (SITE_MODE) {
     connecting(`Connecting to ${server.name}…`, 'Checking your room code, email and password.');
     app.pendingJoin = true;
@@ -790,10 +1058,7 @@ $('#join-form').addEventListener('submit', (e) => {
     return;
   }
   connecting('Checking your room code, email and password…');
-  if (!send({ type: 'join', ...app.creds })) {
-    show('dashboard');
-    dashAlert('Not connected to the server yet. Try again in a moment.');
-  }
+  beginJoin();
 });
 $('#j-cancel').onclick = () => { $('#join-modal').hidden = true; };
 $('#btn-join').onclick = () => openJoin('');
@@ -808,6 +1073,8 @@ $('#btn-create').onclick = () => {
 $('#create-ok').onclick = () => { $('#create-modal').hidden = true; };
 $('#btn-cancel').onclick = () => {
   send({ type: 'cancel' });
+  if (app.conn) { app.conn.stage = 'idle'; app.conn.auth = null; }
+  app.pendingJoin = false;
   stopRejoin();
   app.creds = null;
   show('dashboard');
@@ -848,17 +1115,17 @@ if (SITE_MODE) {
   window.addEventListener('hashchange', () => {
     const link = readLinkFragment();
     if (!link || app.view !== 'dashboard') return;
-    const parsed = normalizeServer(link.server, location.protocol);
-    if (!parsed.error) useServer(parsed);
-    openJoin(link.code, null, link.server);
+    openJoin(link.code, null, link.server, { fromLink: true });
   });
+  // Connect (just to show whether it's online) only to an address you used before, never to
+  // one that arrived in a link.
   const saved = app.session?.server
     ? { url: app.session.server, name: app.session.serverName }
-    : normalizeServer(linkPrefill?.server || localStorage.getItem(LS.server) || '', location.protocol);
+    : normalizeServer(localStorage.getItem(LS.server) || '', location.protocol);
   if (!saved.error) { app.server = saved.url; app.serverName = saved.name; }
   $('#st-address').textContent = app.serverName || 'Not set';
 }
 if (app.session) connecting('Resuming your session…');
 else show('dashboard');
 openWs();
-if (linkPrefill && !app.session) openJoin(linkPrefill.code, null, linkPrefill.server);
+if (linkPrefill && !app.session) openJoin(linkPrefill.code, null, linkPrefill.server, { fromLink: true });

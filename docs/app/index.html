@@ -176,8 +176,9 @@
 <div class="modal-backdrop" id="join-modal" hidden>
   <form class="card modal" id="join-form" autocomplete="off" novalidate>
     <h2>Sign in to your computer</h2>
-    <p>Use the room code from the host panel and the email and password of the account you created on your laptop.</p>
+    <p>Use the room code from the host panel and the email and password of the account you created on your laptop. Your password never leaves this Chromebook: your laptop checks it with a math proof.</p>
     <div id="join-error"></div>
+    <div class="alert warn" id="join-link-note" hidden></div>
     <label class="field" id="j-server-field" hidden><span>Computer address</span>
       <input type="text" id="j-server" placeholder="seasonal-deck-organisms-sf" maxlength="200" spellcheck="false" autocapitalize="off" autocomplete="off">
       <small class="hint">Shown in the host panel on your laptop. It changes each time the laptop starts.</small>

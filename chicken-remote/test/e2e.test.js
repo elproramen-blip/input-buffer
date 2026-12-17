@@ -9,7 +9,8 @@ const { chromium } = require('playwright');
 const { start } = require('../server/index');
 const { DryRunBackend } = require('../server/backends/dryrun');
 const { AccountStore } = require('../server/account');
-const { OWNER, fakeMailer, startFakeSmtp, tempDataDir, accountStore } = require('./helpers');
+const { WebSocketServer } = require('ws');
+const { OWNER, TEST_ITERATIONS, fakeMailer, startFakeSmtp, tempDataDir, accountStore } = require('./helpers');
 
 const SHOTS = process.env.SHOT_DIR || '';
 const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}.png`) }); };
@@ -18,6 +19,28 @@ const shot = async (page, name) => { if (SHOTS) await page.screenshot({ path: pa
 async function typeCode(page, boxes, code) {
   await page.click(`${boxes} input:first-child`);
   await page.keyboard.type(code);
+}
+
+// The remembered-device keys the app keeps in IndexedDB (never the private key's bytes).
+const deviceKeys = (page) => page.evaluate(() => new Promise((resolve, reject) => {
+  const r = indexedDB.open('chicken-remote', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('devices');
+  r.onerror = () => reject(r.error);
+  r.onsuccess = () => {
+    const db = r.result;
+    const all = db.transaction('devices').objectStore('devices').getAll();
+    all.onsuccess = () => {
+      db.close();
+      resolve(all.result.map((d) => ({ id: d.id, type: d.privateKey.type, extractable: d.privateKey.extractable, alg: d.privateKey.algorithm.namedCurve })));
+    };
+  };
+}));
+
+// Everything the page sends over its WebSockets.
+function recordFrames(page) {
+  const sent = [];
+  page.on('websocket', (ws) => ws.on('framesent', (f) => sent.push(String(f.payload))));
+  return sent;
 }
 
 async function waitFor(fn, { timeout = 15000, interval = 100, message = 'condition' } = {}) {
@@ -36,7 +59,7 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
   const smtp = await startFakeSmtp();
   const app = start({
     publicPort: 0, hostPort: 0, publicBind: '127.0.0.1', openBrowser: false, tunnel: 'off',
-    backend, log: () => {}, stunUrls: [], accounts: new AccountStore({ dir: tempDataDir() }),
+    backend, log: () => {}, stunUrls: [], accounts: new AccountStore({ dir: tempDataDir(), iterations: TEST_ITERATIONS }),
   });
   const { publicPort, hostPort } = await app.ready;
   const browser = await chromium.launch({
@@ -48,6 +71,7 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     const clientCtx = await browser.newContext({ viewport: { width: 1366, height: 768 } });
     const host = await hostCtx.newPage();
     const client = await clientCtx.newPage();
+    const clientFrames = recordFrames(client);
     for (const [name, p] of [['host', host], ['client', client]]) {
       p.on('pageerror', (e) => errors.push(`${name}: ${e.message}`));
       p.on('console', (m) => { if (m.type() === 'error') errors.push(`${name} console: ${m.text()}`); });
@@ -133,13 +157,29 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     assert.equal(await host.textContent('#req-name'), 'Test Chromebook');
     assert.match(await host.textContent('#req-verified'), /Email code verified/);
     await shot(host, 'host-request');
-    await host.click('#req-approve');
+    // Approve starts disabled (a stray key can't approve) and nothing in the dialog has focus.
+    assert.equal(await host.isDisabled('#req-approve'), true);
+    assert.equal(await host.evaluate(() => document.activeElement.id), 'req-dialog');
+    await host.keyboard.press('Enter');
+    await host.keyboard.press('Space');
+    await host.waitForTimeout(300);
+    assert.equal(await host.isVisible('#request-modal'), true, 'keys did not approve');
+    await host.click('#req-approve'); // waits until it is enabled
     await host.waitForSelector('#control-banner:not([hidden])');
 
-    // ---- "Remember this Chromebook" stored a trusted-device token on both sides
-    await client.waitForFunction(() => Object.keys(JSON.parse(localStorage.getItem('cr.trust') || '{}')).length === 1);
+    // ---- "Remember this Chromebook": a non-extractable key in the browser, its public half on the laptop
+    await waitFor(async () => (await deviceKeys(client)).length === 1, { message: 'device key saved' });
+    const [key] = await deviceKeys(client);
+    assert.deepEqual({ type: key.type, extractable: key.extractable, alg: key.alg }, { type: 'private', extractable: false, alg: 'P-256' });
     assert.deepEqual(app.accounts.publicInfo().devices.map((d) => d.name), ['Test Chromebook']);
+    assert.equal(app.accounts.findDevice(key.id).name, 'Test Chromebook');
     await host.waitForSelector('#device-list .device-row');
+    // The password never left the page, and the page doesn't keep it.
+    assert.ok(clientFrames.length > 5);
+    assert.equal(clientFrames.filter((f) => f.includes(OWNER.password) || f.includes('wrong-password')).length, 0, 'password never sent');
+    assert.equal(await client.evaluate((pw) => JSON.stringify({ ...localStorage, ...sessionStorage }).includes(pw) ||
+      JSON.stringify(window.__client.creds, (k, v) => (typeof v === 'bigint' ? v.toString(16) : v)).includes(pw), OWNER.password), false, 'password not kept');
+    assert.equal(await client.evaluate(() => typeof window.__client.creds?.x?.value), 'bigint', 'only the derived secret is kept, for re-joins');
 
     // ---- video arrives and keeps playing
     await client.waitForFunction(() => {
@@ -156,6 +196,12 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     assert.equal(codec, 'H264', 'H.264 negotiated first');
     assert.ok(backend.history.includes('O 1'), 'host overlay turned on');
     await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); });
+    // Numbers from the laptop are shown as text, never as page markup.
+    await host.evaluate(() => window.__host.channels.reliable.send(JSON.stringify({
+      type: 'host-stats', encoder: '<img id=pwn1 src=x>', tier: { fps: '<img id=pwn2 src=x onerror="window.pwned=1">', height: 720 } })));
+    await client.waitForTimeout(1500);
+    assert.equal(await client.locator('#pwn1, #pwn2').count(), 0);
+    assert.equal(await client.evaluate(() => window.pwned), undefined);
     // The animated background stays out of the way while streaming, on both sides.
     await client.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'paused');
     await host.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'paused');
@@ -210,11 +256,11 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     }, null, { timeout: 10000 });
     await client.waitForFunction(() => window.__client.lastStats?.height === 540, null, { timeout: 15000 });
 
-    // ---- signaling drop: stream keeps running, session resumes with new token
+    // ---- signaling drop: stream keeps running, the session resumes on a new connection
     const sessionId = app.hub.session.id;
-    const oldToken = await client.evaluate(() => window.__client.session.resumeToken);
-    await client.evaluate(() => window.__client.ws.close());
-    await client.waitForFunction((t) => window.__client.session?.resumeToken && window.__client.session.resumeToken !== t, oldToken, { timeout: 10000 });
+    await client.evaluate(() => { window.__oldConn = window.__client.conn; window.__client.ws.close(); });
+    await client.waitForFunction(() => window.__client.conn && window.__client.conn !== window.__oldConn &&
+      window.__client.conn.stage === 'session' && window.__client.conn.proven, null, { timeout: 10000 });
     assert.equal(app.hub.session.id, sessionId);
     assert.equal(await client.evaluate(() => window.__client.pc.connectionState), 'connected');
 
@@ -506,10 +552,19 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     assert.match(await client.textContent('#dash-alerts'), /declined/);
     assert.equal(await client.textContent('#st-address'), TUNNEL_NAME);
 
+    // ---- a link with an address this Chromebook never used: filled in, flagged, not connected
+    await client.goto(`${siteBase}app/#server=other-words-here&code=${code}`);
+    await client.waitForSelector('#join-modal:not([hidden])');
+    assert.equal(await client.inputValue('#j-server'), 'other-words-here');
+    assert.match(await client.textContent('#join-link-note'), /other-words-here.*host panel/);
+    assert.equal(await client.evaluate(() => window.__client.server), `wss://${TUNNEL_HOST}/ws`, 'still only the address used before');
+    await client.click('#j-cancel');
+
     // ---- the Chromebook link pre-fills the address and room code
     await client.goto(link);
     await client.waitForSelector('#join-modal:not([hidden])');
     assert.equal(await client.inputValue('#j-server'), TUNNEL_NAME);
+    assert.equal(await client.isHidden('#join-link-note'), true, 'no warning for the address used before');
     assert.equal(await client.inputValue('#j-code'), code);
     assert.equal(new URL(client.url()).hash, '', 'room code removed from the address bar');
     assert.equal(await client.inputValue('#j-email'), OWNER.email, 'email remembered');
@@ -557,10 +612,88 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     await client.evaluate(() => { document.querySelector('#dash-alerts').replaceChildren(); });
     if (SITE_IMG_DIR) await client.waitForTimeout(1500); // let the entrance animations finish
     await jpg(client, 'dashboard');
+
+    // ---- the app refuses to run inside another site's page (clickjacking)
+    const framer = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
+    await framer.setContent(`<iframe src="${siteBase}app/" width="900" height="600"></iframe><iframe src="${siteBase}" width="900" height="600"></iframe>`);
+    const [appFrame, siteFrame] = framer.frames().slice(1);
+    await appFrame.waitForFunction(() => /doesn't run inside other pages/.test(document.body.textContent));
+    await siteFrame.waitForFunction(() => /in its own tab/.test(document.body.textContent) && !document.querySelector('.hero'));
+    await framer.close();
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
     await new Promise((r) => pages.close(r));
     await app.stop();
+  }
+});
+
+// A phishing link to a fake "laptop" (the attack found in testing): it gets no password, can't
+// pass the laptop's proof, and the app stops before it shows anything or uses the device key.
+test('fake laptop from a link: no password, no device key, stopped at the proof', { timeout: 90000 }, async () => {
+  const docs = path.resolve(__dirname, '..', '..', 'docs');
+  // A plain local copy of the site is enough here (the fake laptop is on loopback).
+  const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
+  const site = require('http').createServer((req, res) => {
+    let p = new URL(req.url, 'http://x').pathname;
+    if (p.endsWith('/')) p += 'index.html';
+    const file = path.join(docs, p);
+    if (!file.startsWith(docs + path.sep)) { res.writeHead(403); return res.end(); }
+    fs.readFile(file, (err, data) => {
+      if (err) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream' });
+      res.end(data);
+    });
+  });
+  await new Promise((r) => site.listen(0, '127.0.0.1', r));
+  const fake = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise((r) => fake.once('listening', r));
+  const got = [];
+  fake.on('connection', (ws) => {
+    ws.send(JSON.stringify({ type: 'hello', proto: 2, nonce: Buffer.alloc(32, 7).toString('base64'), hostOnline: true, hasRoom: true, accountReady: true }));
+    ws.on('message', (d) => {
+      const msg = JSON.parse(d);
+      got.push(msg);
+      if (msg.type === 'join') {
+        ws.send(JSON.stringify({ type: 'auth-challenge', salt: Buffer.alloc(16, 1).toString('base64'), iterations: 100000, B: Buffer.alloc(256, 9).toString('base64') }));
+      } else if (msg.type === 'auth-proof') {
+        // It can't compute the real M2, so it tries its luck, then pushes a "stream" anyway.
+        ws.send(JSON.stringify({ type: 'approved', sessionId: 'fake', iceServers: [], hostName: 'Totally your laptop' }));
+        ws.send(JSON.stringify({ type: 'auth-ok', M2: Buffer.alloc(32, 3).toString('base64') }));
+        ws.send(JSON.stringify({ type: 'signal', data: { kind: 'description', pcId: 1, description: { type: 'offer', sdp: 'v=0' } } }));
+      }
+    });
+  });
+  const browser = await chromium.launch();
+  const errors = [];
+  try {
+    const client = await (await browser.newContext()).newPage();
+    client.on('pageerror', (e) => errors.push(e.message));
+    const frames = recordFrames(client);
+    const fakeAddr = `http://127.0.0.1:${fake.address().port}`;
+    await client.goto(`http://127.0.0.1:${site.address().port}/app/#server=${encodeURIComponent(fakeAddr)}&code=MAMP-HMUP`);
+    await client.waitForSelector('#join-modal:not([hidden])');
+    assert.match(await client.textContent('#join-link-note'), /127\.0\.0\.1/);
+    await client.waitForTimeout(500);
+    assert.equal(got.length + fake.clients.size, 0, 'opening the link connects to nothing');
+    await client.fill('#j-email', OWNER.email);
+    await client.fill('#j-password', OWNER.password);
+    await client.click('#j-submit');
+    await client.waitForFunction(() => /not your laptop/.test(document.querySelector('#dash-alerts').textContent), null, { timeout: 15000 });
+    assert.equal(await client.isHidden('#view-stream'), true, 'no fake stream');
+    assert.equal(await client.evaluate(() => window.__client.ws), null, 'disconnected');
+    assert.equal(await client.evaluate(() => window.__client.server), null, 'and forgot the address');
+    assert.equal(await client.textContent('#st-host'), '-', "the fake laptop's claims about itself aren't shown");
+    const types2 = got.map((m) => m.type);
+    assert.deepEqual(types2, ['join', 'auth-proof'], 'nothing after the failed proof');
+    assert.equal(JSON.stringify(got).includes(OWNER.password), false, 'the fake laptop never saw the password');
+    assert.equal(frames.some((f) => f.includes(OWNER.password)), false);
+    await client.waitForTimeout(1500);
+    assert.equal(fake.clients.size, 0, 'no reconnect to the fake address');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    fake.close();
+    site.close();
   }
 });

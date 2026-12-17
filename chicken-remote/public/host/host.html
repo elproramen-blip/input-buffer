@@ -100,6 +100,13 @@
 
   <!-- Dashboard -->
   <section id="view-main" hidden>
+    <form class="card spot reveal upgrade-card" id="upgrade-form" autocomplete="off" novalidate hidden>
+      <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.5 3.4 8.3 8 9 4.6-.7 8-4.5 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>One-time security update</h3>
+      <p>Chicken Remote now checks your password with a math proof, so the password itself never travels over the internet and fake sites can't catch it. Enter your password once to turn this on. Until then, Chromebooks can't sign in. Remembered Chromebooks will need an email code one more time.</p>
+      <label class="field"><span>Your Chicken Remote password</span><input type="password" id="upgrade-password" maxlength="128" autocomplete="current-password"></label>
+      <div class="alert error form-error" id="upgrade-error" role="alert"></div>
+      <div class="actions"><button type="submit" class="btn" id="upgrade-submit">Turn on secure sign-in</button></div>
+    </form>
     <div class="grid cols-2">
       <section class="card spot reveal" id="room-card" style="--i:0">
         <h3><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3"/></svg>Your private room</h3>
@@ -243,7 +250,7 @@
 
 <!-- Join request -->
 <div class="modal-backdrop" id="request-modal" hidden>
-  <div class="card modal" role="dialog" aria-modal="true" aria-labelledby="req-title">
+  <div class="card modal" id="req-dialog" role="dialog" aria-modal="true" aria-labelledby="req-title" tabindex="-1">
     <div class="req-head">
       <div class="req-avatar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg></div>
       <div>
@@ -257,7 +264,7 @@
     <div class="req-timer"><i id="req-bar"></i></div>
     <div class="actions">
       <button class="btn ghost" id="req-deny">Deny</button>
-      <button class="btn" id="req-approve">Approve &amp; share screen</button>
+      <button class="btn" id="req-approve" title="Available after a second, so a key you were already pressing can't approve by accident">Approve &amp; share screen</button>
     </div>
   </div>
 </div>

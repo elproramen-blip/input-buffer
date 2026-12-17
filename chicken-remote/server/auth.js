@@ -66,11 +66,13 @@ function tokensEqual(a, b) {
 }
 
 // Sliding-window failure counter. Once a key reaches `max` failures inside
-// `windowMs` it is locked until the oldest failure expires.
+// `windowMs` it is locked until the oldest failure expires. At most `maxKeys`
+// keys are kept, so an attacker cycling through addresses can't grow it forever.
 class FailureLimiter {
-  constructor({ max, windowMs, now = () => Date.now() }) {
+  constructor({ max, windowMs, maxKeys = 10_000, now = () => Date.now() }) {
     this.max = max;
     this.windowMs = windowMs;
+    this.maxKeys = maxKeys;
     this.now = now;
     this.failures = new Map();
   }
@@ -86,6 +88,9 @@ class FailureLimiter {
   isLocked(key) {
     return this._prune(key).length >= this.max;
   }
+  count(key) {
+    return this._prune(key).length;
+  }
   retryAfterMs(key) {
     const list = this._prune(key);
     if (list.length < this.max) return 0;
@@ -94,11 +99,43 @@ class FailureLimiter {
   fail(key) {
     const list = this._prune(key);
     list.push(this.now());
+    if (list.length > this.max) list.shift(); // more than `max` adds nothing
     this.failures.set(key, list);
+    if (this.failures.size > this.maxKeys) this.sweep();
     return list.length;
   }
   reset(key) {
     this.failures.delete(key);
+  }
+  // Drops expired keys, then the oldest ones until a tenth of the room is free again: a flood
+  // of new addresses then costs one sweep per thousand addresses, not one per address.
+  sweep() {
+    for (const key of [...this.failures.keys()]) this._prune(key);
+    const target = Math.floor(this.maxKeys * 0.9);
+    for (const key of this.failures.keys()) {
+      if (this.failures.size <= target) break;
+      this.failures.delete(key);
+    }
+  }
+}
+
+// Token bucket: allows `burst` at once, then `ratePerSec` per second. Used to cap
+// how much sign-in math strangers can make the laptop do.
+class TokenBucket {
+  constructor({ ratePerSec, burst, now = () => Date.now() }) {
+    this.rate = ratePerSec;
+    this.burst = burst;
+    this.now = now;
+    this.tokens = burst;
+    this.at = now();
+  }
+  take() {
+    const t = this.now();
+    this.tokens = Math.min(this.burst, this.tokens + ((t - this.at) / 1000) * this.rate);
+    this.at = t;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
   }
 }
 
@@ -121,5 +158,6 @@ module.exports = {
   verifyPasswordAsync,
   tokensEqual,
   FailureLimiter,
+  TokenBucket,
   turnRestCredentials,
 };

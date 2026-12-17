@@ -28,6 +28,7 @@ const state = {
   pendingQueue: [],
   currentRequest: null,
   requestTimer: null,
+  armTimer: null, // Approve stays disabled for a second after a request appears
   restartTimer: null,
   connectedAt: 0,
 };
@@ -286,6 +287,7 @@ function celebrate(title, text) {
 function renderAccount(s) {
   const a = s.account;
   $('#account-pill').hidden = !a;
+  $('#upgrade-form').hidden = !a?.needsUpgrade;
   if (!a) return;
   $('#account-pill-text').textContent = a.emailHint;
   $('#acct-shown-email').textContent = a.email;
@@ -593,6 +595,9 @@ function onAccountResult(msg) {
     case 'rename':
       if (msg.ok) { closeModal('#rename-modal'); return toast(msg.message); }
       return formError($('#rename-form'), msg.message, $('#rename-input'));
+    case 'upgrade':
+      if (msg.ok) { $('#upgrade-password').value = ''; return toast(msg.message, 5000); }
+      return formError($('#upgrade-form'), msg.message, $('#upgrade-password'));
     case 'delete':
       if (msg.ok) {
         closeModal('#delete-modal');
@@ -604,6 +609,15 @@ function onAccountResult(msg) {
     default:
   }
 }
+
+$('#upgrade-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  if (!$('#upgrade-password').value) return formError(form, 'Enter your password.', $('#upgrade-password'));
+  formError(form, '');
+  hold('upgrade', $('#upgrade-submit'));
+  send({ type: 'account-upgrade', password: $('#upgrade-password').value });
+});
 
 $('#btn-change-password').onclick = () => {
   for (const id of ['#cp-current', '#cp-new', '#cp-new2']) $(id).value = '';
@@ -722,11 +736,18 @@ function showNextRequest() {
     if (left <= 0) closeRequest();
   }, 1000);
   $('#request-modal').hidden = false;
-  $('#req-approve').focus();
+  // No button starts focused and Approve wakes up after a second, so a key you were already
+  // pressing (Space or Enter in a game, say) can't approve a stranger by accident.
+  const approve = $('#req-approve');
+  approve.disabled = true;
+  clearTimeout(state.armTimer);
+  state.armTimer = setTimeout(() => { if (state.currentRequest === req) approve.disabled = false; }, 1000);
+  $('#req-dialog').focus();
   try { new Notification('Chicken Remote', { body: `${req.name} wants to control this laptop` }); } catch { /* optional */ }
 }
 function closeRequest() {
   clearInterval(state.requestTimer);
+  clearTimeout(state.armTimer);
   if (state.currentRequest) ui.closedRequests.add(state.currentRequest.requestId);
   state.currentRequest = null;
   $('#request-modal').hidden = true;
@@ -739,7 +760,7 @@ $('#req-deny').onclick = () => {
 };
 $('#req-approve').onclick = async () => {
   const req = state.currentRequest;
-  if (!req) return;
+  if (!req || $('#req-approve').disabled) return;
   // The click counts as the user gesture that screen capture requires.
   if (!state.stream && !(await startCapture())) {
     send({ type: 'deny', requestId: req.requestId });

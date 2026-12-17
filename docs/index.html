@@ -127,7 +127,7 @@
       <div class="flow-step s1">
         <div class="flow-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M16 7l3 3"/></svg></div>
         <h3>Password</h3>
-        <p>The room code plus your account's email and password.</p>
+        <p>The room code plus your email and password. The password is proven, never sent.</p>
         <div class="mock mock-pass"><span>owner@gmail.com</span><span class="dots"><i>••••••••••</i></span></div>
       </div>
       <div class="flow-link"><i></i></div>
@@ -150,15 +150,17 @@
       <div><b data-count="6">6</b><span>digit code sent to your Gmail for every new device</span></div>
       <div><b data-count="10">10</b><span>minutes before a code expires (and only 5 tries)</span></div>
       <div><b data-count="30">30</b><span>days a "remembered" Chromebook can skip the code</span></div>
-      <div><b data-count="0">0</b><span>passwords stored on the Chromebook</span></div>
+      <div><b data-count="0">0</b><span>times your password is sent over the network</span></div>
     </div>
 
     <ul class="sec-list">
+      <li class="sr"><b>Your password never leaves the Chromebook.</b> The app and your laptop prove to each other that they know it (SRP), so a fake laptop or a fake link gets nothing it can use.</li>
       <li class="sr"><b>Your own account.</b> Created on the laptop with your email and a password, and confirmed with a code sent to that inbox.</li>
       <li class="sr"><b>Codes from your own Gmail.</b> The laptop sends them through Google with a Gmail app password. No third-party email service.</li>
       <li class="sr"><b>Encrypted end to end.</b> Video, audio and input travel over encrypted WebRTC; the website and tunnel use HTTPS.</li>
       <li class="sr"><b>Brute-force lockout.</b> Wrong passwords and wrong codes lock out the sender, and the room code changes itself after repeated attempts.</li>
-      <li class="sr"><b>Trusted devices you control.</b> See every remembered Chromebook in the host panel and remove it with one click. Changing your password signs them all out.</li>
+      <li class="sr"><b>Trusted devices you control.</b> A remembered Chromebook holds a key that can't be copied out of Chrome. See every one in the host panel and remove it with one click. Changing your password signs them all out.</li>
+      <li class="sr"><b>Fake pages are refused.</b> A sign-in passed on through any address that isn't your laptop's is refused even with the right password, and the app won't run inside another site's page.</li>
       <li class="sr"><b>Instant kill switch.</b> Disconnect from either side or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd>; a red bar shows whenever someone has control.</li>
     </ul>
   </section>
