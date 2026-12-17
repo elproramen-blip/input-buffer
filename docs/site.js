@@ -1,4 +1,5 @@
-// Chicken Remote website: scroll reveal, sticky nav, spotlight cards, hero tilt and counters.
+// Chicken Remote website: scroll reveal, sticky nav, spotlight cards, hero tilt, counters and
+// the background floor fade. The animated background itself is app/js/bg.js.
 // Everything here is decoration: the page is complete without it.
 (() => {
   const root = document.documentElement;
@@ -55,13 +56,30 @@
     frame.style.setProperty('--rx', `${(8 * (1 - tilt.scroll) - tilt.y * 6).toFixed(2)}deg`);
     frame.style.setProperty('--ry', `${(tilt.x * 8).toFixed(2)}deg`);
   };
+  // The neon floor of the background (app/js/bg.js) fades once you scroll past the hero.
+  const bg = document.querySelector('.bg-fx');
+  let floor = '';
   const onScroll = () => {
     nav.classList.toggle('scrolled', window.scrollY > 8);
     tilt.scroll = Math.min(1, window.scrollY / 420);
     applyTilt();
+    const f = (1 - 0.72 * Math.min(1, window.scrollY / 700)).toFixed(2);
+    if (bg && f !== floor) bg.style.setProperty('--floor', (floor = f));
   };
   addEventListener('scroll', onScroll, { passive: true });
   onScroll();
+
+  // Put the floor's horizon just under the hero text, so its lines never cross words.
+  const fine = document.querySelector('.hero .fine');
+  const fitFloor = () => {
+    if (!bg || !fine) return;
+    const below = fine.getBoundingClientRect().bottom + window.scrollY + 26;
+    const h = Math.max(0, Math.min(innerHeight * 0.36, innerHeight - below));
+    bg.style.setProperty('--floor-h', `${Math.round(h)}px`);
+  };
+  addEventListener('resize', fitFloor, { passive: true });
+  fitFloor();
+  if (document.fonts) document.fonts.ready.then(fitFloor);
 
   if (reduce) return;
 

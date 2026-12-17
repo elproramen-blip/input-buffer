@@ -46,29 +46,91 @@ a:hover { color: #ffd77a; }
 code, .mono { font-family: var(--mono); }
 ::selection { background: rgba(255, 138, 31, .35); }
 
-/* ---------- animated background (transform-only, cheap to composite) ---------- */
-.bg-fx { position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; background: var(--bg); }
-.bg-fx i {
+/* ---------- animated background ----------
+   Back to front: night sky, aurora, neon floor, stars and embers (canvas from
+   js/bg.js), mouse glow, vignette, film grain. Only transform and opacity
+   animate. Everything moving stops while a stream is on screen (body.streaming)
+   and during a live session on the host (body.live). */
+.bg-fx {
+  --px: 0; --py: 0; --floor: 1;
+  position: fixed; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
+  background:
+    radial-gradient(120% 75% at 50% -18%, #1d1a3f 0%, rgba(29, 26, 63, .55) 32%, rgba(29, 26, 63, 0) 64%),
+    radial-gradient(70% 45% at 50% 108%, rgba(255, 110, 40, .16), rgba(255, 110, 40, 0) 70%),
+    var(--bg);
+}
+/* aurora: soft color clouds plus a northern-lights ribbon, leaning away from the mouse */
+.bg-aurora { position: absolute; inset: -6%; transform: translate3d(calc(var(--px) * -30px), calc(var(--py) * -22px), 0); }
+.bg-aurora i {
   position: absolute; width: 70vmax; height: 70vmax; border-radius: 50%; will-change: transform;
   background: radial-gradient(closest-side, var(--c), transparent);
   animation: drift 26s var(--ease) infinite alternate;
 }
-.bg-fx i:nth-child(1) { --c: rgba(255, 138, 31, .16); top: -38vmax; right: -22vmax; }
-.bg-fx i:nth-child(2) { --c: rgba(56, 214, 255, .10); bottom: -40vmax; left: -25vmax; animation-duration: 32s; animation-delay: -8s; }
-.bg-fx i:nth-child(3) { --c: rgba(155, 123, 255, .09); top: 30%; left: 35%; width: 50vmax; height: 50vmax; animation-duration: 38s; animation-delay: -16s; }
-.bg-fx::after {
-  content: ''; position: absolute; inset: 0;
-  background-image: linear-gradient(rgba(150, 165, 210, .05) 1px, transparent 1px), linear-gradient(90deg, rgba(150, 165, 210, .05) 1px, transparent 1px);
-  background-size: 48px 48px;
-  -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 20%, transparent 75%);
-  mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 20%, transparent 75%);
+.bg-aurora i:nth-child(1) { --c: rgba(255, 138, 31, .24); top: -36vmax; right: -20vmax; }
+.bg-aurora i:nth-child(2) { --c: rgba(56, 214, 255, .14); bottom: -38vmax; left: -24vmax; animation-duration: 32s; animation-delay: -8s; }
+.bg-aurora i:nth-child(3) { --c: rgba(155, 123, 255, .16); top: 22%; left: 28%; width: 56vmax; height: 56vmax; animation-duration: 38s; animation-delay: -16s; }
+.bg-aurora i:nth-child(4) { --c: rgba(255, 79, 154, .11); top: -26vmax; left: -16vmax; width: 54vmax; height: 54vmax; animation-duration: 44s; animation-delay: -22s; }
+.bg-aurora b {
+  position: absolute; left: -15%; right: -15%; top: 2%; height: 48vh; will-change: transform;
+  background: linear-gradient(90deg, transparent 4%, rgba(255, 138, 31, .2) 22%, rgba(255, 194, 61, .14) 36%, rgba(155, 123, 255, .18) 56%, rgba(56, 214, 255, .17) 76%, transparent 96%);
+  -webkit-mask-image: radial-gradient(50% 50% at 50% 50%, #000 0%, rgba(0, 0, 0, .55) 45%, transparent 100%);
+  mask-image: radial-gradient(50% 50% at 50% 50%, #000 0%, rgba(0, 0, 0, .55) 45%, transparent 100%);
+  animation: ribbon 22s ease-in-out infinite alternate;
 }
 @keyframes drift {
   0% { transform: translate3d(0, 0, 0) scale(1); }
   50% { transform: translate3d(-6vmax, 4vmax, 0) scale(1.08); }
   100% { transform: translate3d(5vmax, -3vmax, 0) scale(.95); }
 }
-body.streaming .bg-fx, body.live .bg-fx i { display: none; }
+@keyframes ribbon {
+  0% { transform: rotate(-10deg) translate3d(-5%, 0, 0) skewX(-12deg) scaleY(.8); opacity: .65; }
+  50% { transform: rotate(-6deg) translate3d(1%, 4vh, 0) skewX(8deg) scaleY(1.2); opacity: 1; }
+  100% { transform: rotate(-12deg) translate3d(5%, -2vh, 0) skewX(-4deg) scaleY(.95); opacity: .8; }
+}
+/* neon floor: a grid in perspective that rolls toward you, with a glowing horizon.
+   --floor (0..1) fades it, --floor-h sets how tall it is. */
+.bg-floor {
+  position: absolute; left: -50%; right: -50%; bottom: 0; height: var(--floor-h, 34vh);
+  opacity: var(--floor); transition: opacity .4s linear;
+}
+.bg-floor i {
+  position: absolute; inset: 0; perspective: 220px; perspective-origin: 50% 0;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 3%, rgba(0, 0, 0, .55) 34%, #000 68%, rgba(0, 0, 0, .55));
+  mask-image: linear-gradient(to bottom, transparent 3%, rgba(0, 0, 0, .55) 34%, #000 68%, rgba(0, 0, 0, .55));
+}
+.bg-floor i::before {
+  content: ''; position: absolute; left: 0; right: 0; bottom: -80px; height: 520%;
+  transform-origin: 50% 100%; transform: rotateX(78deg); will-change: transform;
+  background-image:
+    linear-gradient(rgba(255, 150, 60, .5) 2px, transparent 2px),
+    linear-gradient(90deg, rgba(160, 130, 255, .34) 2px, transparent 2px);
+  background-size: 72px 72px;
+  animation: floor-roll 2.6s linear infinite;
+}
+.bg-floor::after {
+  content: ''; position: absolute; left: 22%; right: 22%; top: -60px; height: 120px;
+  background:
+    linear-gradient(90deg, transparent, rgba(255, 180, 110, .55) 30%, rgba(255, 228, 175, .85) 50%, rgba(255, 180, 110, .55) 70%, transparent) center / 100% 1.5px no-repeat,
+    radial-gradient(50% 50% at 50% 50%, rgba(255, 138, 40, .2), rgba(255, 138, 40, 0));
+}
+@keyframes floor-roll { from { transform: rotateX(78deg) translate3d(0, 0, 0); } to { transform: rotateX(78deg) translate3d(0, 72px, 0); } }
+.bg-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.bg-glow {
+  position: absolute; left: 0; top: 0; width: 720px; height: 720px; margin: -360px 0 0 -360px; border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(255, 150, 60, .15), rgba(155, 123, 255, .06) 55%, transparent);
+  opacity: 0; transition: opacity .8s ease; will-change: transform;
+}
+.bg-fx.pointer .bg-glow { opacity: 1; }
+.bg-fx::before {
+  content: ''; position: absolute; inset: 0; z-index: 1;
+  background: radial-gradient(140% 105% at 50% 38%, transparent 52%, rgba(2, 3, 7, .72) 100%);
+}
+.bg-fx::after {
+  content: ''; position: absolute; inset: 0; z-index: 1; opacity: .07;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1.4 0 0 0 -.55'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+body.streaming .bg-fx { display: none; }
+body.live .bg-aurora, body.live .bg-floor, body.live .bg-canvas, body.live .bg-glow { display: none; }
 
 /* ---------- layout ---------- */
 .app { max-width: 1160px; margin: 0 auto; padding: 26px 22px 56px; }
@@ -405,7 +467,7 @@ body.streaming { overflow: hidden; background: #000; }
 .preview { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; border: 1px solid var(--line); object-fit: contain; display: block; }
 .urls { font: 12.5px var(--mono); word-break: break-all; }
 .urls div { padding: 7px 0; border-bottom: 1px dashed var(--line); }
-footer.note { color: var(--faint); font-size: 12.5px; text-align: center; margin-top: 34px; }
+footer.note { color: #7a8399; font-size: 12.5px; text-align: center; width: fit-content; max-width: 100%; margin: 34px auto 0; padding: 7px 16px; border-radius: 14px; background: rgba(7, 8, 13, .78); border: 1px solid rgba(150, 165, 210, .08); }
 
 .activity { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; }
 .activity li { display: grid; grid-template-columns: 24px 1fr auto; gap: 10px; align-items: start; padding: 9px 2px; border-bottom: 1px solid rgba(150, 165, 210, .07); font-size: 13px; line-height: 1.45; animation: rise .35s var(--ease) both; }

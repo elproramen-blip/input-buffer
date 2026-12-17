@@ -97,6 +97,7 @@ chicken-remote/
 │   ├── css/app.css              ← dark gaming theme and animations
 │   ├── fonts/                   ← Inter, Space Grotesk, JetBrains Mono (SIL Open Font License)
 │   ├── img/logo.svg
+│   ├── js/bg.js                 ← animated background (stars, embers, neon floor); pauses while streaming
 │   ├── js/client.js             ← client logic: join, WebRTC receiver, HUD, reconnect
 │   ├── js/input.js              ← keyboard + mouse capture (pointer lock, raw mouse)
 │   ├── js/stats.js              ← FPS, ping, bitrate, loss, quality rating

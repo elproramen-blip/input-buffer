@@ -93,6 +93,8 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     // ---- client dashboard + wrong password (no email is sent)
     await client.goto(`http://127.0.0.1:${publicPort}/`);
     await client.waitForFunction(() => document.querySelector('#st-server').textContent === 'Online');
+    assert.equal(await client.getAttribute('.bg-fx', 'data-state'), 'running', 'animated background on the dashboard');
+    assert.equal(await client.locator('.bg-fx canvas').count(), 1);
     await shot(client, 'client-dashboard');
     await client.click('#btn-join');
     await client.fill('#j-code', code.replace('-', '').toLowerCase());
@@ -152,6 +154,9 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     assert.equal(codec, 'H264', 'H.264 negotiated first');
     assert.ok(backend.history.includes('O 1'), 'host overlay turned on');
     await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); });
+    // The animated background stays out of the way while streaming, on both sides.
+    await client.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'paused');
+    await host.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'paused');
     await shot(client, 'client-stream');
     await shot(host, 'host-active');
     // ---- keyboard
@@ -226,6 +231,7 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     await host.click('#end-session');
     await client.waitForSelector('#view-dashboard:not([hidden])');
     assert.match(await client.textContent('#dash-alerts'), /host ended/);
+    await client.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'running');
     assert.ok(backend.history.includes('O 0'), 'overlay off');
     assert.match(await client.textContent('#recent-list'), new RegExp(code));
 
@@ -311,6 +317,11 @@ test('host restart: a remembered Chromebook signs in again without a code; respo
     await client.waitForSelector('#view-dashboard:not([hidden])');
     const overflow = await client.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     assert.equal(overflow, false, 'no horizontal scrolling on a phone-sized screen');
+    // "Reduce motion" turns the background into a still picture, and back.
+    await client.emulateMedia({ reducedMotion: 'reduce' });
+    await client.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'still');
+    await client.emulateMedia({ reducedMotion: 'no-preference' });
+    await client.waitForFunction(() => document.querySelector('.bg-fx').dataset.state === 'running');
     await client.click('#btn-join');
     await shot(client, 'client-mobile-join');
     assert.equal(await client.inputValue('#j-email'), OWNER.email.toUpperCase(), 'email remembered');
@@ -447,6 +458,10 @@ test('GitHub Pages website: landing page, computer address over wss, link prefil
     const h1Size = await client.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.hero h1')).fontSize));
     assert.ok(h1Size > 30, 'site.css applied');
     assert.equal(await client.evaluate(() => document.documentElement.classList.contains('js')), true, 'site.js runs under the CSP');
+    assert.equal(await client.getAttribute('.bg-fx', 'data-state'), 'running', 'animated background runs under the CSP');
+    const floorClear = await client.evaluate(() =>
+      document.querySelector('.bg-floor').getBoundingClientRect().top >= document.querySelector('.hero .fine').getBoundingClientRect().bottom);
+    assert.ok(floorClear, 'the neon floor starts below the hero text');
     await client.evaluate(() => document.getElementById('faq').scrollIntoView());
     await client.waitForFunction(() => document.querySelector('#faq .sr').classList.contains('in'));
     assert.equal(await client.evaluate(() => document.fonts.check('700 20px "Space Grotesk"')), true, 'web fonts load');
