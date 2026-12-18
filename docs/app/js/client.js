@@ -1,9 +1,9 @@
 // Chromebook / browser client.
 import {
-  $, toast, fmtBitrate, timeAgo, RESOLUTIONS, FPS_OPTIONS, BITRATE_OPTIONS, DEFAULT_QUALITY,
-  preferCodecs, probeHardware, createChannels, wsUrl, normalizeServer, codeBoxes, spotlight, busy, countdown,
+  $, toast, fmtBitrate, timeAgo, RESOLUTIONS, FPS_OPTIONS, BITRATE_OPTIONS, DEFAULT_QUALITY, OLD_DEFAULT_QUALITY,
+  probeCodecs, describeHardware, CODEC_CHOICES as CODECS, createChannels, wsUrl, normalizeServer, codeBoxes, spotlight, busy, countdown,
 } from './common.js';
-import { InputCapture } from './input.js';
+import { InputCapture, videoBox } from './input.js';
 import { StatsMonitor, rateQuality } from './stats.js';
 import * as srp from './srp.js';
 import * as keystore from './keystore.js';
@@ -37,6 +37,12 @@ const prefs = Object.assign({
   quality: { ...DEFAULT_QUALITY }, mode: 'game', sensitivity: 1, rawMouse: true, volume: 1, showStats: true, rememberDevice: false,
 }, safeJson(localStorage.getItem(LS.prefs)) || {});
 prefs.quality = { ...DEFAULT_QUALITY, ...prefs.quality };
+// Settings saved before "Match this screen" existed, and never changed by hand,
+// move to the new default.
+if (prefs.qv !== 2) {
+  if (Object.keys(OLD_DEFAULT_QUALITY).every((k) => prefs.quality[k] === OLD_DEFAULT_QUALITY[k])) prefs.quality.resolution = 'auto';
+  prefs.qv = 2;
+}
 
 const app = {
   ws: null,
@@ -512,6 +518,9 @@ function onApproved(msg, conn) {
   sessionStorage.setItem(SS.session, JSON.stringify(app.session));
   app.iceServers = msg.iceServers || [];
   app.inputEnabled = msg.inputEnabled !== false;
+  // Settings go to the laptop right away (it is still asking to share the screen),
+  // so the stream starts at the right size instead of switching a second later.
+  signal({ kind: 'prefs', quality: { ...prefs.quality, screen: screenSize() } });
   addRecent(code, msg.hostName, SITE_MODE ? app.serverName : '');
   $('#hud-host').textContent = msg.hostName;
   document.title = `${msg.hostName} · Chicken Remote`;
@@ -746,8 +755,9 @@ async function onSignal(data) {
     if (data.pcId !== app.pcId || !app.pc) createPeer(data.pcId);
     const pc = app.pc;
     try {
+      // The laptop picks the codec (it knows which encoder is fast there); the
+      // answer keeps the order of its offer.
       await pc.setRemoteDescription(data.description);
-      for (const t of pc.getTransceivers()) if (t.receiver.track?.kind === 'video') preferCodecs(t);
       await pc.setLocalDescription();
       signal({ kind: 'description', description: pc.localDescription.toJSON(), pcId: data.pcId });
       const queued = app.pendingCandidates.filter((c) => c.pcId === data.pcId);
@@ -795,6 +805,14 @@ const input = new InputCapture({
   },
 });
 app.input = input;
+// Keep the picture on whole device pixels (see videoBox).
+const snapVideo = () => {
+  const v = $('#video');
+  const b = videoBox(v);
+  v.style.objectPosition = b ? `${b.ox}px ${b.oy}px` : '';
+};
+$('#video').addEventListener('resize', snapVideo);
+new ResizeObserver(snapVideo).observe($('#video'));
 input.setMode(prefs.mode);
 input.sensitivity = prefs.sensitivity;
 input.rawMouse = prefs.rawMouse;
@@ -824,6 +842,12 @@ async function statsTick() {
   quality.className = `q-${q.cls}`;
   quality.textContent = `● ${q.label}`;
   const hostFps = Number(hs?.tier?.fps);
+  const encodeMs = Number(hs?.encodeMs);
+  // Rough glass-to-glass estimate: half a frame waiting to be captured, encoding,
+  // one way across the network, the receive buffer, decoding and one frame on screen.
+  const frameMs = 1000 / Math.max(10, s.fps || hostFps || 60);
+  const delayMs = ping != null && s.jitterBufferMs != null && s.decodeMs != null
+    ? frameMs * 1.5 + (Number.isFinite(encodeMs) ? encodeMs : 0) + ping / 2 + s.jitterBufferMs + s.decodeMs : null;
   const lines = [
     ['Quality', quality],
     ['FPS', `${Math.round(s.fps)}${Number.isFinite(hostFps) ? ` / ${Math.round(hostFps)}` : ''}`],
@@ -832,8 +856,10 @@ async function statsTick() {
     ['Resolution', s.width ? `${s.width}×${s.height}` : '-'],
     ['Packet loss', `${(s.loss * 100).toFixed(1)}%`],
     ['Jitter', `${s.jitterMs} ms`],
+    ['Encode', Number.isFinite(encodeMs) ? `${encodeMs.toFixed(1)} ms` : '-'],
     ['Decode', s.decodeMs != null ? `${s.decodeMs.toFixed(1)} ms` : '-'],
     ['Buffer', s.jitterBufferMs != null ? `${Math.round(s.jitterBufferMs)} ms` : '-'],
+    ['Delay (est.)', delayMs != null ? `${Math.round(delayMs)} ms` : '-'],
     ['Route', s.route],
   ];
   $('#stats-overlay').replaceChildren(...lines.map(([k, v]) => {
@@ -859,6 +885,7 @@ fillSelect($('#q-res'), Object.entries(RESOLUTIONS).map(([k, r]) => [k, r.label]
 fillSelect($('#q-fps'), FPS_OPTIONS.map((f) => [f, `${f} fps`]), prefs.quality.fps);
 fillSelect($('#q-bitrate'), BITRATE_OPTIONS.map((b) => [b.kbps, b.label]), prefs.quality.bitrate);
 $('#q-content').value = prefs.quality.content;
+$('#q-codec').value = CODECS.includes(prefs.quality.codec) ? prefs.quality.codec : 'auto';
 $('#q-adaptive').checked = prefs.quality.adaptive;
 $('#c-mode').value = prefs.mode;
 $('#c-sens').value = prefs.sensitivity;
@@ -876,12 +903,18 @@ function readQuality() {
     bitrate: Number($('#q-bitrate').value),
     adaptive: $('#q-adaptive').checked,
     content: $('#q-content').value,
+    codec: $('#q-codec').value,
   };
   savePrefs();
   sendQuality();
 }
-function sendQuality() { sendChannel('reliable', { type: 'quality', quality: prefs.quality }); }
-for (const id of ['#q-res', '#q-fps', '#q-bitrate', '#q-content', '#q-adaptive']) $(id).addEventListener('change', readQuality);
+// The screen in real pixels, so "Match this screen" can size the stream to it.
+function screenSize() {
+  const dpr = window.devicePixelRatio || 1;
+  return { w: Math.round(screen.width * dpr), h: Math.round(screen.height * dpr) };
+}
+function sendQuality() { sendChannel('reliable', { type: 'quality', quality: { ...prefs.quality, screen: screenSize() } }); }
+for (const id of ['#q-res', '#q-fps', '#q-bitrate', '#q-content', '#q-adaptive', '#q-codec']) $(id).addEventListener('change', readQuality);
 
 $('#c-mode').onchange = (e) => setMode(e.target.value);
 $('#c-sens').oninput = (e) => {
@@ -1089,9 +1122,7 @@ function capabilities() {
   $('#st-webrtc').textContent = 'RTCPeerConnection' in window ? 'Supported' : 'Not supported';
   $('#st-lock').textContent = 'requestPointerLock' in Element.prototype ? 'Supported' : 'Not supported';
   $('#st-kblock').textContent = navigator.keyboard?.lock ? 'Supported (in fullscreen)' : 'Not supported';
-  probeHardware('client').then((r) => {
-    $('#st-hwdec').textContent = !r.webcodecs ? 'Unknown (no WebCodecs)' : r.h264 ? 'Available' : 'Not detected';
-  });
+  probeCodecs('client').then((r) => { $('#st-hwdec').textContent = describeHardware(r); });
 }
 
 // ================================================================== boot

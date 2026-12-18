@@ -146,22 +146,88 @@ test('rate-limit keys: IPv4 one by one, a whole IPv6 /64 as one', () => {
 // ---- browser-side pure logic (ES modules)
 const loadCommon = () => import('../public/js/common.js');
 
-test('quality ladder starts at the requested quality and only gets cheaper', async () => {
+test('quality ladder starts at the requested quality and every step down is cheaper', async () => {
   const { buildLadder } = await loadCommon();
+  for (const [src, q] of [
+    [1080, { resolution: '1080p', fps: 60, bitrate: 0 }],
+    [1080, { resolution: 'auto', fps: 60, bitrate: 0, screen: { w: 1366, h: 768 } }],
+    [1440, { resolution: 'native', fps: 120, bitrate: 0 }],
+    [720, { resolution: '1080p', fps: 60, bitrate: 25000 }],
+  ]) {
+    const ladder = buildLadder(src, q);
+    assert.equal(ladder[0].fps, q.fps);
+    for (let i = 1; i < ladder.length; i++) {
+      assert.ok(ladder[i].kbps <= ladder[i - 1].kbps * 0.76, `step ${i} lowers the bitrate (${JSON.stringify(ladder)})`);
+      assert.ok(ladder[i].height <= ladder[0].height);
+    }
+    assert.equal(ladder.at(-1).fps, 30, 'frame rate drops only as a last resort');
+  }
   const ladder = buildLadder(1080, { resolution: '1080p', fps: 60, bitrate: 0 });
   assert.equal(ladder[0].height, 1080);
-  assert.equal(ladder[0].fps, 60);
-  for (const t of ladder) assert.ok(t.height <= 1080 && t.kbps <= ladder[0].kbps);
-  assert.equal(ladder.at(-1).fps, 30, 'frame rate drops only as a last resort');
+  assert.equal(ladder[0].kbps, 20000);
   // Explicit bitrate is honored; resolution can't exceed the source.
   const fixed = buildLadder(720, { resolution: '1080p', fps: 60, bitrate: 25000 });
   assert.equal(fixed[0].height, 720);
   assert.equal(fixed[0].kbps, 25000);
   // Native uses the source height.
   assert.equal(buildLadder(1440, { resolution: 'native', fps: 60, bitrate: 0 })[0].height, 1440);
+  // No near-duplicate steps (768p -> 720p would only cost a keyframe).
+  const heights = buildLadder(1080, { resolution: 'auto', fps: 60, bitrate: 0, screen: { w: 1366, h: 768 } }).map((t) => t.height);
+  assert.ok(!heights.includes(720), heights.join());
 });
 
-test('adaptive controller: warm-up, step down on loss, step up when healthy', async () => {
+test('"Match this screen" streams the height the picture fills on the Chromebook', async () => {
+  const { targetHeight, validScreen, suggestedKbps, DEFAULT_QUALITY } = await loadCommon();
+  assert.equal(DEFAULT_QUALITY.resolution, 'auto');
+  const auto = (w, h) => ({ resolution: 'auto', screen: { w, h } });
+  assert.equal(targetHeight(1080, auto(1366, 768), 1920), 768);
+  assert.equal(targetHeight(1080, auto(1920, 1080), 1920), 1080);
+  assert.equal(targetHeight(1080, auto(1280, 800), 1920), 720, '16:10 screen: the 16:9 picture is letterboxed');
+  assert.equal(targetHeight(1080, auto(2560, 1440), 1920), 1080, 'never more than the laptop has');
+  assert.equal(targetHeight(1200, auto(1366, 768), 1920), 768, '16:10 laptop on a 16:9 Chromebook: limited by height');
+  assert.equal(targetHeight(1080, auto(400, 300), 1920), 360, 'floor');
+  assert.equal(targetHeight(1080, { resolution: 'auto' }, 1920), 1080, 'screen unknown: send the source');
+  assert.equal(targetHeight(1080, auto('x', 768), 1920), 1080, 'nonsense ignored');
+  assert.equal(targetHeight(1440, { resolution: '720p' }, 2560), 720);
+  assert.equal(validScreen({ w: 1e6, h: 768 }), null);
+  assert.deepEqual(validScreen({ w: '1366', h: 768.4 }), { w: 1366, h: 768 });
+  // Bitrate cap: smaller pictures get more bits per pixel, higher frame rates more bits.
+  assert.ok(suggestedKbps(768, 60) > 20000 * (768 / 1080) ** 2);
+  assert.ok(suggestedKbps(1080, 120) > suggestedKbps(1080, 60) && suggestedKbps(1080, 60) > suggestedKbps(1080, 30));
+});
+
+test('codec plan: Auto is H.264 then VP8; a VP8-only plan offers no H.264', async () => {
+  const { codecPlan, preferCodecs } = await loadCommon();
+  assert.deepEqual(codecPlan('auto'), ['video/H264', 'video/VP8']);
+  assert.deepEqual(codecPlan('h264'), ['video/H264', 'video/VP8']);
+  assert.deepEqual(codecPlan('vp8'), ['video/VP8']);
+  assert.deepEqual(codecPlan('vp9'), ['video/VP9', 'video/VP8']);
+  assert.deepEqual(codecPlan('av1'), ['video/AV1', 'video/VP8']);
+  assert.deepEqual(codecPlan('nonsense'), ['video/H264', 'video/VP8']);
+  // preferCodecs offers exactly the plan, plus retransmission/redundancy helpers.
+  const caps = { codecs: [
+    { mimeType: 'video/VP8' }, { mimeType: 'video/rtx' }, { mimeType: 'video/VP9', sdpFmtpLine: 'profile-id=0' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f' },
+    { mimeType: 'video/AV1' }, { mimeType: 'video/red' }, { mimeType: 'video/ulpfec' },
+  ] };
+  const saved = globalThis.RTCRtpSender;
+  globalThis.RTCRtpSender = { getCapabilities: () => caps };
+  try {
+    let set = null;
+    const tx = { setCodecPreferences: (c) => { set = c.map((x) => x.mimeType + (x.sdpFmtpLine?.includes('42e01f') && x.sdpFmtpLine.includes('mode=1') ? ':cb' : '')); } };
+    assert.equal(preferCodecs(tx, codecPlan('vp8')), true);
+    assert.deepEqual(set, ['video/VP8', 'video/rtx', 'video/red', 'video/ulpfec'], 'no H.264 for a Chromebook to pick');
+    preferCodecs(tx, codecPlan('auto'));
+    assert.equal(set[0], 'video/H264:cb', 'constrained baseline H.264 (packetization mode 1) first');
+    assert.equal(set.filter((c) => c.startsWith('video/H264')).length, 3);
+    assert.ok(set.indexOf('video/VP8') > set.lastIndexOf('video/H264:cb'));
+    assert.ok(!set.includes('video/VP9') && !set.includes('video/AV1'));
+  } finally { globalThis.RTCRtpSender = saved; }
+});
+
+test('adaptive controller: warm-up, steps down on loss or a real bandwidth shortage, never for a calm scene', async () => {
   const { adaptStep, ADAPT_WARMUP_MS } = await loadCommon();
   let ctl = { tier: 0, tiers: 4, good: 0, bad: 0 };
   const lossy = { loss: 0.08, availBps: 1e6, limit: 'bandwidth' };
@@ -173,14 +239,47 @@ test('adaptive controller: warm-up, step down on loss, step up when healthy', as
   ctl = adaptStep(ctl, 10000, { ...lossy, elapsedMs: ADAPT_WARMUP_MS + 2 });
   assert.equal(ctl.decision, 'down');
   assert.equal(ctl.tier, 1);
-  const healthy = { loss: 0, availBps: 20e6, limit: 'none', elapsedMs: 60000 };
+  const healthy = { loss: 0, availBps: 20e6, sendBps: 5e6, limit: 'none', elapsedMs: 60000 };
   for (let i = 0; i < 4; i++) { ctl = adaptStep(ctl, 6000, healthy); assert.equal(ctl.decision, 'hold'); }
   ctl = adaptStep(ctl, 6000, healthy);
   assert.equal(ctl.decision, 'up');
   assert.equal(ctl.tier, 0);
-  // CPU-limited encoder also steps down; never below the last tier.
+
+  // A calm scene: the encoder sends 1.2 Mbps, so the estimate sits at ~2 Mbps
+  // against a 15 Mbps target. That is not a slow network: hold, and count as healthy.
+  ctl = { tier: 1, tiers: 4, good: 0, bad: 0 };
+  const calm = { loss: 0, availBps: 2e6, sendBps: 1.2e6, limit: 'none', elapsedMs: 60000 };
+  for (let i = 0; i < 4; i++) { ctl = adaptStep(ctl, 15000, calm); assert.notEqual(ctl.decision, 'down'); }
+  ctl = adaptStep(ctl, 15000, calm);
+  assert.equal(ctl.decision, 'up', 'a calm scene lets quality recover');
+
+  // A calm scene just after a congestion blip: the estimate fell to about what is
+  // being sent, but the encoder has bits to spare (WebRTC reports no bandwidth
+  // limit). Still not a slow network.
+  ctl = { tier: 0, tiers: 4, good: 0, bad: 0 };
+  const blip = { loss: 0, availBps: 1.3e6, sendBps: 1.5e6, limit: 'none', elapsedMs: 60000 };
+  for (let i = 0; i < 6; i++) { ctl = adaptStep(ctl, 15000, blip); assert.equal(ctl.decision, 'hold'); }
+  assert.equal(ctl.tier, 0);
+
+  // The encoder already sends all the network allows, that is well short of the
+  // target, and WebRTC has had to lower the picture for it.
+  ctl = { tier: 0, tiers: 4, good: 0, bad: 0 };
+  const short = { loss: 0, availBps: 5e6, sendBps: 4.6e6, limit: 'bandwidth', elapsedMs: 60000 };
+  ctl = adaptStep(ctl, 15000, short);
+  ctl = adaptStep(ctl, 15000, short);
+  assert.equal(ctl.decision, 'down');
+
+  // CPU pressure is WebRTC's to handle (it lowers the resolution itself): no step
+  // down here, and no step up while it lasts.
+  ctl = { tier: 2, tiers: 4, good: 4, bad: 0 };
+  for (let i = 0; i < 6; i++) {
+    ctl = adaptStep(ctl, 6000, { loss: 0, availBps: 20e6, sendBps: 5e6, limit: 'cpu', elapsedMs: 60000 });
+    assert.equal(ctl.decision, 'hold');
+  }
+  assert.equal(ctl.tier, 2);
+  // Never below the last tier.
   ctl = { tier: 3, tiers: 4, good: 0, bad: 5 };
-  ctl = adaptStep(ctl, 2000, { loss: 0, availBps: 20e6, limit: 'cpu', elapsedMs: 60000 });
+  ctl = adaptStep(ctl, 2000, { ...lossy, elapsedMs: 60000 });
   assert.equal(ctl.tier, 3);
 });
 

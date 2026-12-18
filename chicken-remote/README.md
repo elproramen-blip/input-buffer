@@ -177,33 +177,48 @@ or close the console window.
 | Game mouse mode | Mouse is captured; raw relative movement goes to the game (FPS cameras) |
 | Desktop mouse mode | Pointer maps 1:1 onto the laptop screen (menus, launchers, Windows) |
 | Sensitivity | Settings → *Mouse sensitivity* (0.1× to 4×) |
-| Stats | **Stats** button: FPS, ping, bitrate, resolution, loss, jitter, decode time, route |
+| Stats | **Stats** button: FPS, ping, bitrate, resolution, loss, jitter, encode and decode time, buffer, estimated delay, route |
 | Search key | Sent as the Windows key |
 
-**Quality settings** (Settings panel): resolution (native/1440p/1080p/900p/720p/540p), frame rate (30/60/90/120),
-bitrate (auto or 3 to 40 Mbps), content type (Gaming = keep frame rate, Desktop = keep sharpness) and
-**Auto-adjust to network speed**.
+**Quality settings** (Settings panel): resolution (**Match this screen**, the default, or native/1440p/1080p/900p/720p/540p),
+frame rate (30/60/90/120), bitrate (auto or 3 to 40 Mbps), content type (Gaming = keep frame rate, Desktop = keep
+sharpness), **video codec** (Auto/H.264/VP8/VP9/AV1) and **Auto-adjust to network speed**.
+
+*Match this screen* streams the size the Chromebook can actually show (768p on a 1366×768 screen), so the picture
+is shown pixel for pixel instead of being stretched or shrunk, and every bit of the bitrate goes into pixels you see.
 
 ## How the gaming optimizations work
 
-- **Hardware encoding**: the host prefers **H.264**, which Chrome/Edge encode on the NVIDIA GPU (NVENC through
-  Media Foundation) and Chromebooks decode in hardware. Where Chrome exposes it, the host panel and the client's
-  settings show the encoder and decoder actually in use (Chrome hides these names from pages it doesn't consider
-  allowed to see hardware details, in which case they show "-"). A **WebCodecs** probe
-  (`VideoEncoder.isConfigSupported` with `prefer-hardware`) reports hardware support before you connect.
+- **Hardware encoding**: with the codec on **Auto**, the host offers **H.264** first, which Chrome/Edge encode on
+  the GPU (NVIDIA NVENC, Intel Quick Sync or AMD, through Media Foundation) and Chromebooks decode in hardware.
+  The host panel lists the hardware encoders Chrome reports for WebRTC (`navigator.mediaCapabilities`, type
+  `webrtc`, asked about 1080p60) and, while streaming, the encoder in use and its time per frame. Without a hardware
+  encoder Chrome encodes H.264 in software on **one** CPU core: fine up to about 768p60, but if WebRTC reports the
+  CPU as the limit for 3 s, the host switches to **VP8**, which can spread the work over several cores. You can pick
+  the codec yourself on the Chromebook (Settings → Video codec) or in the host panel; the Chromebook's choice wins.
   WebRTC does the encoding itself, because it already includes congestion control and a jitter buffer. A
-  WebCodecs-over-data-channel pipeline would have to rebuild those and would add latency, not remove it.
+  WebCodecs-over-data-channel pipeline would have to rebuild those.
 - **Latency first**: the receiver's jitter buffer target is set to 0 (`jitterBufferTarget`), content hint is
   `motion`, degradation preference is `maintain-framerate` (lower resolution before dropping frames),
-  and encodings get high network priority.
+  and encodings get high network priority. Video and audio travel as **separate streams**, so the video is never
+  held back to line up with the audio buffer. The Chromebook sends its screen size and settings as soon as it is
+  approved and the first frame already has the right size: Chrome sizes its receive buffer by the largest frames
+  it has seen, so a resolution switch right after connecting (one huge keyframe) would add delay for minutes. For
+  the same reason the resolution is held for the first 8 s. In a stream bench (software H.264, two Chrome
+  instances on one 4-core machine) this cut the median delay from a frame being drawn on the laptop to it being
+  shown on the Chromebook from about 67 ms to about 53 ms, and the Chromebook's buffer from about 33 ms to 20 ms.
 - **Input path**: keys, buttons and wheel go over a reliable ordered data channel; mouse motion goes over an
   **unordered, no-retransmit** channel so a lost packet never delays newer movement. Motion is coalesced to
   ≤ 250 packets/s, read from `pointerrawupdate` (not frame-aligned), and in game mode uses
   `requestPointerLock({ unadjustedMovement: true })` for raw mouse deltas. Keys are injected as **scan codes**,
   which games that use DirectInput / raw input require.
-- **Adaptive quality**: every 2 s the host reads packet loss, available bandwidth and encoder limits. After two bad
-  readings it steps down a quality ladder (bitrate → resolution → finally 30 fps). After 10 s of healthy readings it
-  steps back up. The first 10 s after connecting are ignored, because WebRTC always starts at a low bitrate.
+- **Adaptive quality**: every 2 s the host reads packet loss, the bandwidth estimate and encoder limits. It steps
+  down a quality ladder (bitrate → resolution → finally 30 fps; every step costs less than the one before) after
+  two bad readings: more than 4% loss, or a real shortage, where the encoder already sends about all the estimate
+  allows, that is well short of the target, and WebRTC has had to lower the picture for it. A calm scene (a menu,
+  a pause) is *not* a shortage, even though WebRTC's estimate stays low then: it only climbs to about 1.5× what is
+  really sent. CPU pressure never steps down here (WebRTC already lowers the resolution for it), it only blocks a
+  step up. After 10 s of healthy readings it steps back up. The first 10 s after connecting are ignored.
 - **Auto reconnect**: if only the signaling connection drops, the stream keeps running and the client resumes with a
   one-time token. If the video connection breaks, the host restarts ICE and, if that fails, builds a fresh connection.
   If the host restarts, the client keeps retrying, and you approve it again.
@@ -324,8 +339,12 @@ checkbox lets you test the relay.
 - If a game runs **as administrator**, Windows blocks input from normal programs. Run `start-host.bat` as
   administrator too (right-click → *Run as administrator*).
 - Chrome's screen capture typically delivers up to **60 fps**. Higher settings are allowed but rarely reached.
-- 720p60 at 8 to 10 Mbps is a good starting point on school Wi-Fi. Use Auto bitrate unless you know your speeds.
-- Plug the laptop into power and Ethernet if you can. Turn off Windows "Enhance pointer precision" for
+- Keep **Match this screen** and Auto bitrate unless you have a reason not to. If school Wi-Fi stutters, try 720p60.
+- **Plug the laptop into its charger** and choose *Best performance* (Windows Settings → System → Power). On battery,
+  Windows slows the CPU and GPU, and the encoder with them.
+- **Cap the game's frame rate** at 60 (or V-Sync on). A game running at hundreds of fps leaves the GPU no time
+  to encode the stream.
+- Use Ethernet or **5 GHz** Wi-Fi for the laptop if you can. Turn off Windows "Enhance pointer precision" for
   consistent aim.
 
 ## Limitations (please read)
@@ -360,6 +379,8 @@ checkbox lets you test the relay.
 | Stream stuck on "Starting stream…" | Peer-to-peer is blocked. Configure TURN (above). |
 | No sound | When approving, tick **Also share system audio**, choose *Entire screen*, then click the video once on the Chromebook. |
 | Stuttery video | Lower resolution to 720p, leave Auto-adjust on, check *Packet loss* in Stats. |
+| Laggy (delay) | Open **Stats** on the Chromebook. *Delay (est.)* is the sum of the parts: high **Buffer** or **Jitter** = the network (Wi-Fi; try 5 GHz or Ethernet), high **Encode** = the laptop (charger, *Best performance*, cap the game's fps, try another *Video codec*), high **Decode** = the Chromebook (lower the resolution), high **Ping** with *Route: relay* = traffic goes through the TURN relay. |
+| Blurry or blocky picture | Keep *Match this screen*. In the host panel, *Limited by: cpu* means the laptop can't encode fast enough (see the line above; on *Auto* it moves to VP8 by itself), *bandwidth* means the network is the limit (5 GHz or Ethernet, or a lower resolution). |
 | Mouse too fast/slow | Settings → Mouse sensitivity, or toggle *Raw mouse input*. |
 
 ## Testing
@@ -368,7 +389,7 @@ checkbox lets you test the relay.
 npm install
 npm test                      # unit + server integration tests (SRP sign-in, accounts, email codes, SMTP, signaling, approval, rate limits, reconnect, input)
 npm install --no-save playwright && npx playwright install chromium
-npm run test:e2e              # real Chromium host + client: account setup, email codes, video, H.264, keyboard, mouse, quality, reconnect, website, fake laptop
+npm run test:e2e              # real Chromium host + client: account setup, email codes, video, H.264 and codec switching, keyboard, mouse, quality, reconnect, website, fake laptop
 npm run build:site            # rebuild ../docs (the GitHub website) after changing site/ or public/
 SITE_IMG_DIR=site/img npm run test:e2e   # also re-take the website screenshots, then build:site again
 ```

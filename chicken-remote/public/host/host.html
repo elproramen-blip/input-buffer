@@ -148,8 +148,17 @@
           <span class="pill" id="capture-info">Not capturing</span>
         </div>
         <p class="small">Choose <b>Entire screen</b> and tick <b>Also share system audio</b> to hear the game on the Chromebook. Capture also starts when you approve a device.</p>
-        <div class="kv"><span>Hardware H.264 encoder (WebCodecs probe)</span><b id="hw-enc">…</b></div>
+        <div class="kv"><span>Hardware video encoders</span><b id="hw-enc">…</b></div>
         <div class="kv"><span>Encoder in use</span><b id="enc-impl">-</b></div>
+        <label class="field" style="margin-top:12px"><span>Video codec</span>
+          <select id="codec-choice">
+            <option value="auto">Auto (recommended): H.264, or VP8 if this laptop can't keep up</option>
+            <option value="h264">H.264</option>
+            <option value="vp8">VP8 (no hardware needed, uses several CPU cores)</option>
+            <option value="vp9">VP9 (sharper, heavier)</option>
+            <option value="av1">AV1 (sharpest, needs a recent GPU)</option>
+          </select>
+        </label>
       </section>
     </div>
 

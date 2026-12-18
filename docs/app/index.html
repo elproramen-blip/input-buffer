@@ -72,7 +72,7 @@
       <div class="kv"><span>Host computer</span><b id="st-host">-</b></div>
       <div class="kv"><span>Secure connection (HTTPS)</span><b id="st-https">-</b></div>
       <div class="kv"><span>WebRTC</span><b id="st-webrtc">-</b></div>
-      <div class="kv"><span>Hardware H.264 decode</span><b id="st-hwdec">…</b></div>
+      <div class="kv"><span>Hardware video decoders</span><b id="st-hwdec">…</b></div>
       <div class="kv"><span>Mouse capture (Pointer Lock)</span><b id="st-lock">-</b></div>
       <div class="kv"><span>Keyboard capture (Keyboard Lock)</span><b id="st-kblock">-</b></div>
     </section>
@@ -142,6 +142,15 @@
     <label class="field"><span>Bitrate</span><select id="q-bitrate"></select></label>
     <label class="field"><span>Content</span>
       <select id="q-content"><option value="motion">Gaming (smooth, lowest latency)</option><option value="detail">Desktop / text (sharp)</option></select>
+    </label>
+    <label class="field"><span>Video codec</span>
+      <select id="q-codec">
+        <option value="auto">Auto: the laptop picks the fastest</option>
+        <option value="h264">H.264</option>
+        <option value="vp8">VP8</option>
+        <option value="vp9">VP9 (sharper, more work for the laptop)</option>
+        <option value="av1">AV1 (sharpest, needs a recent laptop)</option>
+      </select>
     </label>
     <label class="check"><input type="checkbox" id="q-adaptive" checked> Auto-adjust to network speed</label>
     <hr>

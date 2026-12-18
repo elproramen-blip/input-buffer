@@ -6,6 +6,22 @@
 const MOTION_INTERVAL_MS = 4; // coalesce mouse movement to at most 250 packets/s
 const HOTKEY_CODE = 'KeyM'; // Ctrl+Alt+Shift+M: open menu / free the mouse
 
+// Where the picture sits inside the <video> element (object-fit: contain), with
+// its offset snapped to whole device pixels. The page positions the picture by
+// this same box, so a stream one pixel narrower than the screen (1365 wide on a
+// 1366 screen) shows 1:1 instead of half a pixel off the grid, which would blur
+// every column; and the pointer maps onto exactly what is shown.
+export function videoBox(v) {
+  const vw = v.videoWidth; const vh = v.videoHeight;
+  const r = v.getBoundingClientRect();
+  if (!vw || !vh || !r.width || !r.height) return null;
+  const scale = Math.min(r.width / vw, r.height / vh);
+  const w = vw * scale; const h = vh * scale;
+  const dpr = window.devicePixelRatio || 1;
+  const snap = (px) => Math.floor(px * dpr) / dpr;
+  return { r, w, h, ox: snap((r.width - w) / 2), oy: snap((r.height - h) / 2) };
+}
+
 export class InputCapture {
   constructor({ stage, video, sendReliable, sendMotion, onHotkey, onLockChange }) {
     this.stage = stage;
@@ -179,13 +195,9 @@ export class InputCapture {
   // Map a client point to 0..1 coordinates of the remote screen, accounting
   // for letterboxing (the video uses object-fit: contain).
   _toVideo(clientX, clientY) {
-    const v = this.video;
-    if (!v.videoWidth) return null;
-    const r = v.getBoundingClientRect();
-    const scale = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
-    const w = v.videoWidth * scale; const h = v.videoHeight * scale;
-    const left = r.left + (r.width - w) / 2; const top = r.top + (r.height - h) / 2;
-    const x = (clientX - left) / w; const y = (clientY - top) / h;
+    const b = videoBox(this.video);
+    if (!b) return null;
+    const x = (clientX - b.r.left - b.ox) / b.w; const y = (clientY - b.r.top - b.oy) / b.h;
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
   }
 }

@@ -192,8 +192,12 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
     assert.ok(frames2 > frames1 + 20, `frames advancing (${frames1} -> ${frames2})`);
     await client.waitForFunction(() => /FPS/.test(document.querySelector('#stats-overlay').textContent) &&
       /Ping\s*\d+ ms/.test(document.querySelector('#stats-overlay').textContent), null, { timeout: 10000 });
+    // Auto codec: H.264, unless software H.264 couldn't keep up and the host moved to VP8.
     const codec = await client.evaluate(() => window.__client.lastStats?.codec);
-    assert.equal(codec, 'H264', 'H.264 negotiated first');
+    const movedToVp8 = await host.evaluate(() => window.__host.softwareH264);
+    assert.equal(codec, movedToVp8 ? 'VP8' : 'H264', 'H.264 first');
+    // The picture is sized for the Chromebook's screen from the first frame.
+    assert.deepEqual(await host.evaluate(() => window.__host.quality.screen), await client.evaluate(() => ({ w: Math.round(screen.width * devicePixelRatio), h: Math.round(screen.height * devicePixelRatio) })));
     assert.ok(backend.history.includes('O 1'), 'host overlay turned on');
     await client.evaluate(() => { document.querySelector('#hud').classList.remove('hide'); });
     // Numbers from the laptop are shown as text, never as page markup.
@@ -254,6 +258,18 @@ test('account + email code sign-in, streaming, input, quality and reconnect end 
       const enc = window.__host.videoSender?.getParameters().encodings[0];
       return enc && Math.abs(enc.scaleResolutionDownBy - 720 / 540) < 0.01 && enc.maxFramerate === 30 && enc.maxBitrate === 3000000;
     }, null, { timeout: 10000 });
+    await client.waitForFunction(() => window.__client.lastStats?.height === 540, null, { timeout: 15000 });
+
+    // ---- codec picked on the Chromebook: the laptop renegotiates the same connection
+    const pcBefore = await host.evaluate(() => window.__host.pcId);
+    const [pick, want] = codec === 'VP8' ? ['h264', 'H264'] : ['vp8', 'VP8'];
+    await client.evaluate((v) => { const c = document.querySelector('#q-codec'); c.value = v; c.dispatchEvent(new Event('change')); }, pick);
+    await client.waitForFunction((w) => window.__client.lastStats?.codec === w, want, { timeout: 15000 });
+    assert.equal(await host.evaluate(() => window.__host.pcId), pcBefore, 'same peer connection');
+    assert.equal(await host.evaluate(() => {
+      const enc = window.__host.videoSender.getParameters().encodings[0];
+      return Math.abs(enc.scaleResolutionDownBy - 720 / 540) < 0.01 && enc.maxFramerate === 30 && enc.maxBitrate === 3000000;
+    }), true, 'quality settings kept across the codec change');
     await client.waitForFunction(() => window.__client.lastStats?.height === 540, null, { timeout: 15000 });
 
     // ---- signaling drop: stream keeps running, the session resumes on a new connection

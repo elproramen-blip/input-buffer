@@ -2,8 +2,8 @@
 // approved client, applies quality settings, and forwards input events from
 // the client's data channels to the local server (which injects them).
 import {
-  $, toast, fmtBitrate, timeAgo, DEFAULT_QUALITY, RESOLUTIONS, FPS_OPTIONS, buildLadder,
-  preferCodecs, probeHardware, createChannels, wsUrl, adaptStep, withStartBitrate,
+  $, toast, fmtBitrate, timeAgo, DEFAULT_QUALITY, RESOLUTIONS, FPS_OPTIONS, buildLadder, targetHeight, validScreen,
+  preferCodecs, codecPlan, CODEC_CHOICES, probeCodecs, describeHardware, createChannels, wsUrl, adaptStep, withStartBitrate,
   codeBoxes, spotlight, busy, countdown,
 } from '/js/common.js';
 
@@ -31,8 +31,24 @@ const state = {
   armTimer: null, // Approve stays disabled for a second after a request appears
   restartTimer: null,
   connectedAt: 0,
+  // Video codec: 'auto' is H.264, or VP8 once software H.264 can't keep up (see codecPlan).
+  codecChoice: CODEC_CHOICES.includes(params.get('codec')) ? params.get('codec')
+    : CODEC_CHOICES.includes(localStorage.getItem('cr.hostCodec')) ? localStorage.getItem('cr.hostCodec') : 'auto',
+  hw: {},                // hardware encoders found by probeCodecs('host') (shown in the panel)
+  softwareH264: false,   // software H.264 couldn't keep up here: use VP8 instead
+  slowTicks: 0,
+  videoTransceiver: null,
+  answers: 0,            // answers applied on the current peer connection
+  prefsSeen: false,      // the Chromebook's quality settings arrived for this session
+  prefsWaiters: [],
 };
 window.__host = state; // exposed for debugging and automated tests
+// Which encoders are hardware-accelerated (shown in the panel).
+probeCodecs('host').then((r) => {
+  state.hw = r;
+  const el = document.querySelector('#hw-enc');
+  if (el) el.textContent = describeHardware(r);
+}).catch(() => {});
 state.chromebookLink = () => chromebookLink(state.server || {});
 
 // ------------------------------------------------------------------ activity
@@ -132,6 +148,7 @@ function onServer(msg) {
     case 'session-start':
       state.sessionId = msg.sessionId;
       state.sessionName = msg.name;
+      state.prefsSeen = false;
       return startPeer();
     case 'signal':
       if (msg.sessionId === state.sessionId) onSignal(msg.data);
@@ -781,7 +798,10 @@ async function startCapture() {
     if (params.has('testpattern')) {
       stream = testPattern();
     } else {
-      const video = { frameRate: { ideal: 60, max: 120 }, width: { max: 3840 }, height: { max: 2160 }, cursor: 'always' };
+      // Capture at the frame rate that will be sent: capturing a 144 Hz screen at 120 fps
+      // only to throw frames away costs the laptop time and makes motion uneven.
+      const fps = state.quality.fps || 60;
+      const video = { frameRate: { ideal: fps, max: fps }, width: { max: 3840 }, height: { max: 2160 }, cursor: 'always' };
       const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
       const opts = { video, audio, systemAudio: 'include', selfBrowserSurface: 'exclude', surfaceSwitching: 'include', monitorTypeSurfaces: 'include' };
       // If system audio (or a constraint) can't be satisfied, fall back to
@@ -879,7 +899,20 @@ $('#stop-capture').onclick = () => {
 };
 
 // ------------------------------------------------------------------- WebRTC
-function startPeer() {
+async function startPeer() {
+  // The Chromebook sends its settings (screen size, codec, frame rate) through
+  // signaling as soon as it is approved. Starting with them avoids switching
+  // resolution a second later, and that switch's large keyframe would make the
+  // Chromebook buffer more video for minutes. Older Chromebook pages don't
+  // send them: then go ahead after a moment.
+  if (!state.prefsSeen) {
+    await new Promise((resolve) => {
+      const done = () => { clearTimeout(timer); state.prefsWaiters = state.prefsWaiters.filter((r) => r !== done); resolve(); };
+      const timer = setTimeout(done, 1000);
+      state.prefsWaiters.push(done);
+    });
+    state.prefsSeen = true; // waited once: reconnects of this session don't wait again
+  }
   if (!state.stream || !state.sessionId) return;
   closePeer();
   const pcId = ++state.pcId;
@@ -891,12 +924,18 @@ function startPeer() {
   state.pc = pc;
 
   const vTrack = state.stream.getVideoTracks()[0];
-  state.ladder = buildLadder(vTrack.getSettings().height || 1080, state.quality);
+  const src = vTrack.getSettings();
+  state.ladder = buildLadder(src.height || 1080, state.quality, src.width);
   state.tier = 0;
+  state.answers = 0;
+  state.slowTicks = 0;
   const tier = state.ladder[0];
+  // Video and audio travel in separate streams on purpose: tracks of one stream
+  // are lip-synced, and the Chromebook would hold video frames back to line
+  // them up with its (bigger) audio buffer. For games, picture first.
   const vtx = pc.addTransceiver(vTrack, {
     direction: 'sendonly',
-    streams: [state.stream],
+    streams: [new MediaStream([vTrack])],
     sendEncodings: [{
       maxBitrate: tier.kbps * 1000,
       maxFramerate: tier.fps,
@@ -905,10 +944,11 @@ function startPeer() {
       networkPriority: 'high',
     }],
   });
-  preferCodecs(vtx);
+  preferCodecs(vtx, currentCodecPlan());
+  state.videoTransceiver = vtx;
   state.videoSender = vtx.sender;
   const aTrack = state.stream.getAudioTracks()[0];
-  if (aTrack) pc.addTransceiver(aTrack, { direction: 'sendonly', streams: [state.stream] });
+  if (aTrack) pc.addTransceiver(aTrack, { direction: 'sendonly', streams: [new MediaStream([aTrack])] });
 
   state.channels = createChannels(pc);
   for (const ch of Object.values(state.channels)) ch.onmessage = (e) => onChannelMessage(e.data);
@@ -932,6 +972,8 @@ function startPeer() {
       clearTimeout(state.restartTimer);
       state.connectedAt = Date.now();
       applyTier();
+      clearTimeout(state.settleTimer);
+      state.settleTimer = setTimeout(() => { if (state.pc === pc) applyTier(); }, SETTLE_MS + 100);
       startStats();
     } else if (pc.connectionState === 'failed') {
       log('Connection failed, restarting ICE…');
@@ -948,10 +990,12 @@ function startPeer() {
 function closePeer() {
   clearInterval(state.statsTimer);
   clearTimeout(state.restartTimer);
+  clearTimeout(state.settleTimer);
   if (state.pc) { state.pc.onconnectionstatechange = null; state.pc.close(); }
   state.pc = null;
   state.channels = null;
   state.videoSender = null;
+  state.videoTransceiver = null;
   state.lastOut = null;
 }
 
@@ -972,13 +1016,22 @@ async function onSignal(data) {
     log('Client asked for a fresh connection');
     return startPeer();
   }
+  if (data.kind === 'prefs') {
+    setQuality(data.quality);
+    state.prefsSeen = true;
+    for (const done of state.prefsWaiters.slice()) done();
+    return;
+  }
   const pc = state.pc;
   if (!pc || data.pcId !== state.pcId) return;
   try {
     if (data.kind === 'description') {
       const d = data.description;
       const startKbps = Math.min(10000, Math.round((state.ladder[state.tier]?.kbps || 4000) * 0.8));
-      await pc.setRemoteDescription(d.type === 'answer' ? { type: d.type, sdp: withStartBitrate(d.sdp, startKbps) } : d);
+      // Only the first answer gets the start-bitrate hint: on a later one (codec
+      // switch) it could reset the bandwidth estimate the connection has learned.
+      const first = d.type === 'answer' && state.answers++ === 0;
+      await pc.setRemoteDescription(first ? { type: d.type, sdp: withStartBitrate(d.sdp, startKbps) } : d);
     }
     else if (data.kind === 'candidate') await pc.addIceCandidate(data.candidate);
   } catch (err) { log(`Signal error: ${err.message}`); }
@@ -1013,17 +1066,25 @@ function setQuality(q) {
   if (Number.isFinite(Number(q.bitrate)) && q.bitrate >= 0 && q.bitrate <= 100000) next.bitrate = Number(q.bitrate);
   next.adaptive = q.adaptive !== false;
   next.content = q.content === 'detail' ? 'detail' : 'motion';
+  const screen = validScreen(q.screen);
+  if (screen) next.screen = screen;
+  if (CODEC_CHOICES.includes(q.codec)) next.codec = q.codec;
+  if (JSON.stringify(next) === JSON.stringify(state.quality)) return; // nothing changed
   const fpsChanged = next.fps !== state.quality.fps;
+  const codecChanged = (next.codec || 'auto') !== (state.quality.codec || 'auto');
   state.quality = next;
   const vTrack = state.stream?.getVideoTracks()[0];
   if (!vTrack) return;
   vTrack.contentHint = next.content;
   if (fpsChanged) vTrack.applyConstraints({ frameRate: { ideal: next.fps, max: next.fps } }).catch(() => {});
-  state.ladder = buildLadder(vTrack.getSettings().height || 1080, next);
+  const src = vTrack.getSettings();
+  state.ladder = buildLadder(src.height || 1080, next, src.width);
   state.tier = 0;
   state.goodTicks = state.badTicks = 0;
-  log(`Quality: ${next.resolution} ${next.fps}fps ${next.bitrate ? `${next.bitrate / 1000} Mbps` : 'auto bitrate'}${next.adaptive ? ', adaptive' : ''}`);
+  const res = next.resolution === 'auto' ? `${targetHeight(src.height || 1080, next, src.width)}p (matches the Chromebook)` : next.resolution;
+  log(`Quality: ${res} ${next.fps}fps ${next.bitrate ? `${next.bitrate / 1000} Mbps` : 'auto bitrate'}${next.adaptive ? ', adaptive' : ''}`);
   applyTier();
+  if (codecChanged) { state.softwareH264 = false; state.slowTicks = 0; renegotiate(); }
 }
 
 // Quality changes can arrive in quick bursts (one message per setting). Only one
@@ -1031,6 +1092,7 @@ function setQuality(q) {
 // overwrite newer settings; so queue them and always apply the latest tier.
 let tierApplying = null;
 let tierAgain = false;
+const SETTLE_MS = 8000;
 function applyTier() {
   if (tierApplying) { tierAgain = true; return tierApplying; }
   tierApplying = (async () => {
@@ -1053,8 +1115,12 @@ async function applyTierNow() {
   enc.scaleResolutionDownBy = Math.max(1, srcH / tier.height);
   enc.priority = 'high';
   enc.networkPriority = 'high';
-  // Under pressure, keep the frame rate and drop resolution (best for games).
-  p.degradationPreference = state.quality.content === 'detail' ? 'maintain-resolution' : 'maintain-framerate';
+  // Under pressure, keep the frame rate and drop resolution (best for games). For
+  // the first seconds the resolution is held: start-up frames are rough while
+  // the bitrate settles, and a resolution cut WebRTC takes then tends to stick
+  // for the whole session.
+  const settling = Date.now() - state.connectedAt < SETTLE_MS;
+  p.degradationPreference = state.quality.content === 'detail' || settling ? 'maintain-resolution' : 'maintain-framerate';
   try {
     await sender.setParameters(p);
   } catch {
@@ -1066,6 +1132,68 @@ async function applyTierNow() {
   }
   $('#s-tier').textContent = `${tier.height}p${tier.fps} · ${fmtBitrate(tier.kbps * 1000)}${state.quality.adaptive ? ` (${state.tier + 1}/${state.ladder.length})` : ''}`;
   sendCtrl({ type: 'quality-applied', quality: state.quality, tier, tierIndex: state.tier, tiers: state.ladder.length });
+}
+
+// -------------------------------------------------------------------- codecs
+// The Chromebook's codec setting wins; "Auto" there means this panel's setting.
+function codecChoice() {
+  const c = state.quality.codec;
+  return c && c !== 'auto' && CODEC_CHOICES.includes(c) ? c : state.codecChoice;
+}
+
+function currentCodecPlan() {
+  const choice = codecChoice();
+  return codecPlan(state.softwareH264 && choice === 'auto' ? 'vp8' : choice);
+}
+
+// Re-offers the stream with the current codec plan (same connection, no restart).
+// While an offer/answer is still in flight, it runs as soon as that finishes.
+async function renegotiate() {
+  const pc = state.pc;
+  const vtx = state.videoTransceiver;
+  if (!pc || !vtx) return;
+  if (pc.signalingState !== 'stable') {
+    pc.addEventListener('signalingstatechange', function again() {
+      if (pc.signalingState !== 'stable') return;
+      pc.removeEventListener('signalingstatechange', again);
+      if (state.pc === pc) renegotiate();
+    });
+    return;
+  }
+  preferCodecs(vtx, currentCodecPlan());
+  try {
+    await pc.setLocalDescription();
+    signal({ kind: 'description', description: pc.localDescription.toJSON(), pcId: state.pcId });
+  } catch (err) { log(`Could not change the video codec: ${err.message}`); }
+}
+
+// With "Auto", H.264 goes first. A hardware encoder is never the problem; the
+// browser's software one runs on a single CPU core, and when it can't keep up
+// WebRTC reports the CPU as the limit and lowers the resolution. After three
+// seconds of that, switch to VP8, which can spread the work over several cores.
+// (Encode time alone can't tell: a hardware encoder's pipeline can hold a frame
+// for a while without being slow.)
+function checkSlowH264(out, codecMime, encodeMs) {
+  if (codecChoice() !== 'auto' || state.softwareH264 || codecMime !== 'video/H264') return;
+  if (out.powerEfficientEncoder === true) { state.slowTicks = 0; return; } // hardware: a CPU limit comes from elsewhere
+  state.slowTicks = out.qualityLimitationReason === 'cpu' ? state.slowTicks + 1 : 0;
+  if (state.slowTicks < 3) return;
+  state.softwareH264 = true;
+  log(`Software H.264 can't keep up on this laptop${encodeMs != null ? ` (${encodeMs.toFixed(1)} ms a frame)` : ''}: switching to VP8, which can spread the work over several CPU cores`, 'warn');
+  renegotiate();
+}
+
+const codecSelect = $('#codec-choice');
+if (codecSelect) {
+  codecSelect.value = state.codecChoice;
+  codecSelect.onchange = () => {
+    state.codecChoice = CODEC_CHOICES.includes(codecSelect.value) ? codecSelect.value : 'auto';
+    localStorage.setItem('cr.hostCodec', state.codecChoice);
+    state.softwareH264 = false;
+    state.slowTicks = 0;
+    log(`Video codec: ${codecSelect.selectedOptions[0]?.textContent || state.codecChoice}`);
+    renegotiate();
+  };
 }
 
 // -------------------------------------------------- stats + adaptive control
@@ -1092,9 +1220,16 @@ async function statsTick() {
   if (!pair) report.forEach((s) => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
   if (!out) return;
 
-  let kbps = NaN;
-  if (state.lastOut) kbps = ((out.bytesSent - state.lastOut.bytesSent) * 8) / ((out.timestamp - state.lastOut.timestamp) / 1000);
+  const prev = state.lastOut;
+  let sendBps = NaN;
+  let encodeMs = null;
+  if (prev) {
+    sendBps = ((out.bytesSent - prev.bytesSent) * 8) / ((out.timestamp - prev.timestamp) / 1000);
+    const frames = out.framesEncoded - prev.framesEncoded;
+    if (frames > 0) encodeMs = ((out.totalEncodeTime - prev.totalEncodeTime) / frames) * 1000;
+  }
   state.lastOut = out;
+  const codecMime = (out.codecId && byId.get(out.codecId)?.mimeType) || '';
   const rtt = pair?.currentRoundTripTime != null ? Math.round(pair.currentRoundTripTime * 1000) : null;
   const local = pair && byId.get(pair.localCandidateId);
   const remote = pair && byId.get(pair.remoteCandidateId);
@@ -1105,14 +1240,17 @@ async function statsTick() {
 
   $('#s-res').textContent = out.frameWidth ? `${out.frameWidth}×${out.frameHeight}` : '-';
   $('#s-fps').textContent = out.framesPerSecond != null ? `${Math.round(out.framesPerSecond)} fps` : '-';
-  $('#s-bitrate').textContent = fmtBitrate(kbps);
+  $('#s-bitrate').textContent = fmtBitrate(sendBps);
   $('#s-rtt').textContent = rtt != null ? `${rtt} ms` : '-';
   $('#s-route').textContent = route;
   $('#s-limit').textContent = out.qualityLimitationReason || 'none';
-  $('#enc-impl').textContent = encoder + hw;
+  const codecName = codecMime.replace('video/', '');
+  $('#enc-impl').textContent = `${codecName ? `${codecName} · ` : ''}${encoder}${hw}${encodeMs != null ? ` · ${encodeMs.toFixed(1)} ms/frame` : ''}`;
+  checkSlowH264(out, codecMime, encodeMs);
 
   sendCtrl({
     type: 'host-stats', encoder: encoder + hw, limit: out.qualityLimitationReason || 'none',
+    encodeMs: encodeMs != null ? Math.round(encodeMs * 10) / 10 : null, codec: codecName,
     sendFps: out.framesPerSecond, width: out.frameWidth, height: out.frameHeight,
     availKbps: pair?.availableOutgoingBitrate ? Math.round(pair.availableOutgoingBitrate / 1000) : null,
     tier: state.ladder[state.tier], tierIndex: state.tier, tiers: state.ladder.length, adaptive: state.quality.adaptive,
@@ -1123,12 +1261,12 @@ async function statsTick() {
   const ctl = adaptStep(
     { tier: state.tier, tiers: state.ladder.length, good: state.goodTicks, bad: state.badTicks },
     state.ladder[state.tier].kbps,
-    { loss: remoteIn?.fractionLost ?? 0, availBps: pair?.availableOutgoingBitrate, limit: out.qualityLimitationReason || 'none',
+    { loss: remoteIn?.fractionLost ?? 0, availBps: pair?.availableOutgoingBitrate, sendBps, limit: out.qualityLimitationReason || 'none',
       elapsedMs: Date.now() - state.connectedAt },
   );
   state.tier = ctl.tier; state.goodTicks = ctl.good; state.badTicks = ctl.bad;
   if (ctl.decision === 'down') {
-    log(`Network/CPU pressure (loss ${((remoteIn?.fractionLost ?? 0) * 100).toFixed(1)}%, limited by ${out.qualityLimitationReason}): lowering quality`, 'warn');
+    log(`Network pressure (loss ${((remoteIn?.fractionLost ?? 0) * 100).toFixed(1)}%, estimate ${fmtBitrate(pair?.availableOutgoingBitrate)}): lowering quality`, 'warn');
     applyTier();
   } else if (ctl.decision === 'up') {
     log('Network looks healthy: raising quality');
@@ -1137,9 +1275,6 @@ async function statsTick() {
 }
 
 // --------------------------------------------------------------------- boot
-probeHardware('host').then((r) => {
-  $('#hw-enc').textContent = !r.webcodecs ? 'WebCodecs unavailable' : r.h264 ? 'Available' : 'Not detected (software)';
-});
 spotlight();
 renderActivity();
 connect();
